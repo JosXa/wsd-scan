@@ -89,6 +89,12 @@ class TestMultiPage:
         assert fake.retrieved == 1
         assert pdf_pages(str(tmp_path / "scan.pdf")) == 1
 
+    def test_pdf_page_size_follows_scan_resolution(self, monkeypatch, device, tmp_path):
+        device(pages=1)
+        scan(monkeypatch, make_profile(tmp_path, resolution=200), "Platen")
+        with open(str(tmp_path / "scan.pdf"), "rb") as f:
+            assert re.search(rb"/MediaBox\s*\[\s*0 0 14\.4 21\.6\s*\]", f.read())
+
     def test_images_kept_without_pdf(self, monkeypatch, device, tmp_path):
         device(pages=2)
         scan(monkeypatch, make_profile(tmp_path, use_pdf=False), "ADF")
@@ -125,6 +131,12 @@ class TestWorkFolder:
         assert os.listdir(str(target)) == ["scan.pdf"]  # no page images, no leftover .part file
         assert os.listdir(str(work)) == []
         assert pdf_pages(str(target / "scan.pdf")) == 2
+
+    def test_missing_target_folder_is_created(self, monkeypatch, device, tmp_path):
+        device(pages=1)
+        target, work = tmp_path / "out", tmp_path / "work"
+        scan(monkeypatch, make_profile(target, work_folder=str(work)), "Platen")
+        assert os.listdir(str(target)) == ["scan.pdf"]
 
     def test_images_moved_without_pdf(self, monkeypatch, device, tmp_path):
         device(pages=2)

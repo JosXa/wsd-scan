@@ -638,6 +638,7 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None):
     target_folder = profile["target_folder"]
     work_folder = profile.get("work_folder") or target_folder
     os.makedirs(work_folder, exist_ok=True)
+    os.makedirs(target_folder, exist_ok=True)
 
     image_id = 0
     picture_files = []
@@ -677,7 +678,8 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None):
             if profile.get("levels"):
                 img = apply_levels(img, *profile["levels"])
             picture_file = "%s/%s_%d.%s" % (work_folder, file_name, image_id, save_format)
-            img.save(picture_file, format=save_format, quality=profile["quality"])
+            img.save(picture_file, format=save_format, quality=profile["quality"],
+                     dpi=(profile["resolution"], profile["resolution"]))
             logger.info("Saved: %s", picture_file)
             picture_files.append(picture_file)
             image_id += 1
