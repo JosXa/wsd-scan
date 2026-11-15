@@ -41,7 +41,7 @@ class FakeDevice:
         self.retrieved += 1
         if self.retrieved > self.pages:
             return Image.NONE
-        return Image.new("RGB", (40, 60), "white")
+        return Image.new("RGB", (40, 60), (235, 235, 235))
 
 
 @pytest.fixture
@@ -93,6 +93,24 @@ class TestMultiPage:
         device(pages=2)
         scan(monkeypatch, make_profile(tmp_path, use_pdf=False), "ADF")
         assert sorted(os.listdir(str(tmp_path))) == ["scan_0.jpeg", "scan_1.jpeg"]
+
+
+class TestLevels:
+    def test_grey_background_becomes_white(self, monkeypatch, device, tmp_path):
+        device(pages=1)
+        scan(monkeypatch, make_profile(tmp_path, use_pdf=False, image_format="png", levels=[64, 217]), "Platen")
+        assert Image.open(str(tmp_path / "scan_0.png")).getpixel((0, 0)) == (255, 255, 255)
+
+    def test_without_levels_the_image_is_unchanged(self, monkeypatch, device, tmp_path):
+        device(pages=1)
+        scan(monkeypatch, make_profile(tmp_path, use_pdf=False, image_format="png"), "Platen")
+        assert Image.open(str(tmp_path / "scan_0.png")).getpixel((0, 0)) == (235, 235, 235)
+
+    def test_levels_maps_endpoints_in_grayscale(self):
+        img = Image.new("L", (3, 1))
+        img.putdata([64, 140, 217])
+        levelled = wsd_scan__events.apply_levels(img, 64, 217)
+        assert [levelled.getpixel((x, 0)) for x in range(3)] == [0, 127, 255]
 
 
 # --- work_folder

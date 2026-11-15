@@ -123,6 +123,11 @@ class TestProfiles:
             # mail_service.yaml has 'sender' not 'resolution'
             assert "resolution" in p, "Non-scan profile leaked into list: %s" % p
 
+    def test_profiles_dir_from_environment(self, monkeypatch, tmp_path):
+        (tmp_path / "doc.yaml").write_text("id: doc\nname: Document\nresolution: 300\n")
+        monkeypatch.setenv("WSD_SCAN_PROFILES_DIR", str(tmp_path))
+        assert [p["id"] for p in read_profiles_from_yaml()] == ["doc"]
+
 
 # --- ScanTicket.override_params ---
 
@@ -204,4 +209,10 @@ class TestScanTicketOverride:
         profile = {"paper_size": "A4", "resolution": 200, "input_src": "Auto"}
         ticket.override_params(profile)
         assert ticket.doc_params.compression_factor == 100
+
+    def test_compression_factor_from_profile(self):
+        ticket = make_test_ticket()
+        profile = {"paper_size": "A4", "resolution": 300, "input_src": "Platen", "compression_factor": 1}
+        ticket.override_params(profile)
+        assert ticket.doc_params.compression_factor == 1
         assert ticket.doc_params.images_num == 1

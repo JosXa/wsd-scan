@@ -176,7 +176,7 @@ class ScanTicket:
 
         self.doc_params.input_src = profile["input_src"]
 
-        self.doc_params.compression_factor = 100
+        self.doc_params.compression_factor = profile.get("compression_factor", 100)
         self.doc_params.images_num = 1
 
         # Sync back side with front so the ticket is consistent

@@ -75,7 +75,8 @@ Options for `start`:
 
 ## Scan profiles
 
-Profiles are YAML files in `wsd_scan/profiles/`. Each profile becomes an entry
+Profiles are YAML files in `wsd_scan/profiles/`, or in the directory named by the
+`WSD_SCAN_PROFILES_DIR` environment variable. Each profile becomes an entry
 on the printer's scan panel. Hot-reloaded — edit a profile and it takes effect
 without restarting the service.
 
@@ -86,6 +87,8 @@ color: RGB24               # RGB24, Grayscale8, BlackAndWhite1
 format: jfif               # WSD format string (device-dependent)
 image_format: jpeg         # PIL save format
 quality: 70                # 0-100, PIL save quality
+compression_factor: 100    # optional: WS-Scan CompressionQualityFactor sent to the device (default 100)
+levels: [64, 217]          # optional: stretch this input range to 0-255, e.g. to whiten grey paper
 target_folder: ~/Pictures/scans  # output directory (~ and $HOME expanded)
 work_folder: /tmp/wsd-scan      # optional: page images go here, only the PDF lands in target_folder
 send_email: False          # send scanned document via SMTP

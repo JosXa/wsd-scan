@@ -65,21 +65,25 @@ def noop(args):
     logger.info("Nothing to do")
 
 
+def profiles_dir():
+    return os.path.expanduser(os.environ.get("WSD_SCAN_PROFILES_DIR") or wsd_common.abs_path("profiles"))
+
+
 def read_profiles_from_yaml():
     from os import walk
 
     excluded_files = ["mail_service.yaml"]
-    profiles_dir = wsd_common.abs_path("profiles")
+    directory = profiles_dir()
 
     files = []
-    for (dirpath, dirnames, filenames) in walk(profiles_dir):
+    for (dirpath, dirnames, filenames) in walk(directory):
         files.extend(filenames)
         break
 
     profiles = []
     for file in files:
         if file not in excluded_files:
-            with open(profiles_dir + "/" + file) as yaml_file:
+            with open(directory + "/" + file) as yaml_file:
                 yaml_object = yaml.load(yaml_file, Loader=yaml.FullLoader)
                 # Expand ~ and $HOME in target_folder/work_folder so users can write
                 # either absolute paths, ~/Pictures/scans, or $HOME/Pictures/scans
@@ -218,8 +222,8 @@ def start(args):
             resubscribe_at = time.monotonic() + RESUBSCRIBE_S
 
             # Profile hot-reload: poll profiles dir for changes
-            profiles_dir = wsd_common.abs_path("profiles")
-            last_mtime = os.path.getmtime(profiles_dir)
+            watched_dir = profiles_dir()
+            last_mtime = os.path.getmtime(watched_dir)
 
             while True:
                 time.sleep(2)
@@ -253,7 +257,7 @@ def start(args):
                     logger.info("Re-subscribing before the subscriptions expire (Renew not supported).")
                     leave(4)
                 try:
-                    current_mtime = os.path.getmtime(profiles_dir)
+                    current_mtime = os.path.getmtime(watched_dir)
                     if current_mtime != last_mtime:
                         last_mtime = current_mtime
                         logger.info("Profiles changed, reloading...")

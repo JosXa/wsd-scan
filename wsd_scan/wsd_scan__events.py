@@ -610,6 +610,12 @@ def device_initiated_scan_worker(client_context: str,
         _count_scan(-1)
 
 
+def apply_levels(img, black, white):
+    """Stretch [black, white] to the full 0-255 range, so a grey paper background becomes white."""
+    lut = [min(255, max(0, round((value - black) * 255 / (white - black)))) for value in range(256)]
+    return img.point(lut * len(img.getbands()))
+
+
 def _scan_worker(client_context, scan_identifier, file_name, input_source=None):
     host = host_map[client_context]
     dest_token = token_map[client_context]
@@ -668,6 +674,8 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None):
             if img == Image.NONE:
                 break
 
+            if profile.get("levels"):
+                img = apply_levels(img, *profile["levels"])
             picture_file = "%s/%s_%d.%s" % (work_folder, file_name, image_id, save_format)
             img.save(picture_file, format=save_format, quality=profile["quality"])
             logger.info("Saved: %s", picture_file)
