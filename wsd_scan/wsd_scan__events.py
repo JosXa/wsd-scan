@@ -30,8 +30,10 @@ token_map = {}
 host_map = {}
 profile_map = {}
 
-# Number of scan workers currently transferring images (cli waits for them before it exits to re-subscribe).
+# Scan workers currently transferring images (cli waits for them before it exits to re-subscribe) and scan
+# workers that have ended (passive mode renews the subscriptions after each scan).
 _active_scans = 0
+_finished_scans = 0
 _active_lock = threading.Lock()
 
 
@@ -40,10 +42,22 @@ def active_scans():
         return _active_scans
 
 
-def _count_scan(delta):
+def finished_scans():
+    with _active_lock:
+        return _finished_scans
+
+
+def _scan_started():
     global _active_scans
     with _active_lock:
-        _active_scans += delta
+        _active_scans += 1
+
+
+def _scan_finished():
+    global _active_scans, _finished_scans
+    with _active_lock:
+        _active_scans -= 1
+        _finished_scans += 1
 
 
 def wsd_scanner_all_events_subscribe(hosted_scan_service: wsd_transfer__structures.HostedService,
@@ -603,11 +617,11 @@ def device_initiated_scan_worker(client_context: str,
     :param input_source: the input source from the ScanAvailableEvent (e.g. "Platen", "ADF")
     :type input_source: str
     """
-    _count_scan(1)
+    _scan_started()
     try:
         _scan_worker(client_context, scan_identifier, file_name, input_source)
     finally:
-        _count_scan(-1)
+        _scan_finished()
 
 
 def apply_levels(img, black, white):

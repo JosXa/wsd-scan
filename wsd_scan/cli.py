@@ -4,6 +4,7 @@ import os
 import signal
 import threading
 import time
+from urllib.parse import urlparse
 
 import yaml
 
@@ -15,6 +16,8 @@ from . import wsd_transfer__operations
 from . import wsd_discovery__parsers
 from . import wsd_discovery__structures
 from . import wsd_eventing__operations
+from . import ssdp_presence
+from . import xml_helpers
 
 logger = logging.getLogger("wsd_scan")
 
@@ -27,10 +30,14 @@ DEFAULT_PORT = 6666
 # service manager (systemd Restart=on-failure, Docker restart policy) starts it again and it subscribes
 # afresh. If the device does not support Renew at all, it exits the same way shortly before expiry.
 # Exit codes: 2 = subscribe failed, 3 = subscriptions lost, 4 = planned re-subscribe (no Renew support).
+# With --passive, the receiver never contacts a device that is not in use: see README, "Passive mode".
 RENEW_INTERVAL_S = int(os.environ.get("WSD_SCAN_RENEW_S", "300"))
 RENEW_EXPIRES = os.environ.get("WSD_SCAN_RENEW_EXPIRES", "PT1H")
 RESUBSCRIBE_S = int(os.environ.get("WSD_SCAN_RESUBSCRIBE_S", "3300"))
 SCAN_WAIT_S = int(os.environ.get("WSD_SCAN_WAIT_FOR_SCANS_S", "300"))
+ABSENT_AFTER_S = int(os.environ.get("WSD_SCAN_ABSENT_AFTER_S", "120"))
+POWER_ON_DELAY_S = int(os.environ.get("WSD_SCAN_POWER_ON_DELAY_S", "30"))
+SUBSCRIBE_ATTEMPTS = 5
 
 
 def _renew_all(hosted_service, subscription_ids):
@@ -96,61 +103,163 @@ def read_profiles_from_yaml():
     return profiles
 
 
+class _ProfileWatcher:
+    def __init__(self):
+        self.directory = profiles_dir()
+        self.mtime = os.path.getmtime(self.directory)
+
+    def reload_if_changed(self):
+        try:
+            current_mtime = os.path.getmtime(self.directory)
+            if current_mtime == self.mtime:
+                return
+            self.mtime = current_mtime
+            logger.info("Profiles changed, reloading...")
+            new_profiles = read_profiles_from_yaml()
+            wsd_globals.scan_profiles = new_profiles
+            for p in new_profiles:
+                ctx = p["id"]
+                if ctx in wsd_scan__events.profile_map:
+                    wsd_scan__events.profile_map[ctx] = p
+                    logger.info("Updated profile: %s", ctx)
+            logger.info("Profile reload complete (%d profiles).", len(new_profiles))
+        except Exception as e:
+            logger.debug("Profile reload check failed: %s", e)
+
+
+def _find_target(args):
+    if args.auto:
+        scanners = wsd_discovery__operations.auto_discover_scanners(timeout=5)
+        if not scanners:
+            logger.error("No WSD scanners found on the network. Use -t to specify target manually.")
+            return None
+        if len(scanners) == 1:
+            logger.info("Auto-discovered scanner: %s", scanners[0].ep_ref_addr)
+        else:
+            logger.info("Found %d scanners:", len(scanners))
+            for i, s in enumerate(scanners):
+                logger.info("  [%d] %s", i, s.ep_ref_addr)
+            logger.info("Using first scanner: %s", scanners[0].ep_ref_addr)
+        return scanners[0]
+
+    logger.info("Target: %s", args.target)
+    logger.info("Discovering device...")
+    target_service = None
+    try:
+        target_service = wsd_discovery__operations.get_device(args.target)
+    except Exception as e:
+        logger.info("Direct WS-Discovery probe of %s failed (%s).", args.target, e)
+    if target_service is None:
+        # Some scanners do not answer a WS-Discovery Probe sent as an HTTP POST
+        # to their scan endpoint (they respond to Probe only over UDP), so
+        # get_device() returns nothing or errors out. Fall back to addressing
+        # the supplied URL directly. A few devices reject a bare URL as the
+        # wsa:To with wsa:DestinationUnreachable and require their real endpoint
+        # reference (a urn:uuid); pass it via --endpoint-reference in that case
+        # (it can be read from a UDP WS-Discovery ProbeMatch).
+        logger.info("No probe response; addressing the target URL directly.")
+        target_service = wsd_discovery__structures.TargetService()
+        target_service.ep_ref_addr = args.endpoint_reference or args.target
+    # Use the provided URL directly for transport — the device may
+    # advertise XAddrs (e.g. secondary interfaces) that are unreachable,
+    # causing timeouts. We know this URL works; don't let the probe
+    # response override it.
+    target_service.xaddrs = {args.target}
+    return target_service
+
+
+def _find_scanner_service(args):
+    target_service = _find_target(args)
+    if target_service is None:
+        return None
+    logger.info("Device found. Getting metadata...")
+    try:
+        result = wsd_transfer__operations.wsd_get(target_service)
+    except StopIteration:
+        result = False
+    if not result:
+        logger.error("Device did not respond to WS-Transfer Get. It may need a reboot.")
+        return None
+    (target_info, hosted_services) = result
+    scanner = next((hs for hs in hosted_services if "wscn:ScannerServiceType" in hs.types), None)
+    if scanner is None:
+        logger.error("Device has no scanner service.")
+    return scanner
+
+
+def _unsubscribe_all(hosted_service, subscription_ids):
+    logger.info("Unsubscribing from device...")
+    for sub_id in subscription_ids:
+        try:
+            wsd_eventing__operations.wsd_unsubscribe(hosted_service, sub_id)
+        except Exception:
+            pass
+
+
+def _subscribe_profiles(hosted_service, listen_addr):
+    """Subscribe to all scanner events and to one ScanAvailable event per profile, which adds one panel entry
+    each. Returns the subscription ids, or None after cancelling them if the device refused a subscription."""
+    logger.info("Pushing profiles to device...")
+    subscription_ids = []
+    all_events_sub = wsd_scan__events.wsd_scanner_all_events_subscribe(hosted_service, listen_addr)
+    if all_events_sub:
+        subscription_ids.append(all_events_sub)
+
+    for profile in wsd_globals.scan_profiles:
+        client_context = profile["id"]
+        result = wsd_scan__events.wsd_scan_available_event_subscribe(hosted_service,
+                                                                     profile["name"],
+                                                                     client_context,
+                                                                     listen_addr)
+        if not result:
+            logger.error("Subscribe for profile %s failed.", client_context)
+            _unsubscribe_all(hosted_service, subscription_ids)
+            return None
+        sub_id, dest_token = result
+        if sub_id:
+            subscription_ids.append(sub_id)
+        if dest_token is not None:
+            wsd_scan__events.profile_map[client_context] = profile
+            wsd_scan__events.token_map[client_context] = dest_token
+            wsd_scan__events.host_map[client_context] = hosted_service
+    return subscription_ids
+
+
+def _connect(args, listen_addr):
+    """Look the device up and subscribe. Returns (hosted_service, subscription_ids) or None."""
+    try:
+        hosted_service = _find_scanner_service(args)
+        if hosted_service is None:
+            return None
+        subscription_ids = _subscribe_profiles(hosted_service, listen_addr)
+    except Exception as e:
+        logger.warning("Subscribing failed: %s", e)
+        return None
+    if subscription_ids is None:
+        return None
+    return hosted_service, subscription_ids
+
+
 def start(args):
     if args.debug:
         wsd_common.enable_debug()
         logging.getLogger("wsd_scan").setLevel(logging.DEBUG)
 
-    port = args.port
-
-    if args.auto:
-        scanners = wsd_discovery__operations.auto_discover_scanners(timeout=5)
-        if not scanners:
-            logger.error("No WSD scanners found on the network. Use -t to specify target manually.")
-            return
-        if len(scanners) == 1:
-            target_service = scanners[0]
-            logger.info("Auto-discovered scanner: %s", target_service.ep_ref_addr)
-        else:
-            logger.info("Found %d scanners:", len(scanners))
-            for i, s in enumerate(scanners):
-                logger.info("  [%d] %s", i, s.ep_ref_addr)
-            target_service = scanners[0]
-            logger.info("Using first scanner: %s", target_service.ep_ref_addr)
-    else:
-        if not args.target:
-            logger.error("Either --auto or --target is required.")
-            return
-        logger.info("Target: %s", args.target)
-        logger.info("Discovering device...")
-        target_service = None
-        try:
-            target_service = wsd_discovery__operations.get_device(args.target)
-        except Exception as e:
-            logger.info("Direct WS-Discovery probe of %s failed (%s).", args.target, e)
-        if target_service is None:
-            # Some scanners do not answer a WS-Discovery Probe sent as an HTTP POST
-            # to their scan endpoint (they respond to Probe only over UDP), so
-            # get_device() returns nothing or errors out. Fall back to addressing
-            # the supplied URL directly. A few devices reject a bare URL as the
-            # wsa:To with wsa:DestinationUnreachable and require their real endpoint
-            # reference (a urn:uuid); pass it via --endpoint-reference in that case
-            # (it can be read from a UDP WS-Discovery ProbeMatch).
-            logger.info("No probe response; addressing the target URL directly.")
-            target_service = wsd_discovery__structures.TargetService()
-            target_service.ep_ref_addr = args.endpoint_reference or args.target
-        # Use the provided URL directly for transport — the device may
-        # advertise XAddrs (e.g. secondary interfaces) that are unreachable,
-        # causing timeouts. We know this URL works; don't let the probe
-        # response override it.
-        target_service.xaddrs = {args.target}
-
-    logger.info("Device found. Getting metadata...")
-    try:
-        (target_info, hosted_services) = wsd_transfer__operations.wsd_get(target_service)
-    except StopIteration:
-        logger.error("Device did not respond to WS-Transfer Get. It may need a reboot.")
+    if args.passive and not args.target:
+        logger.error("--passive needs --target: it recognizes the device by the IP address in that URL.")
         return
+    if not args.auto and not args.target:
+        logger.error("Either --auto or --target is required.")
+        return
+
+    port = args.port
+    listen_addr = "http://%s:%d/wsd" % (args.self, port)
+
+    hosted_service = None
+    if not args.passive:
+        hosted_service = _find_scanner_service(args)
+        if hosted_service is None:
+            return
 
     logger.info("Loading profiles...")
     wsd_globals.scan_profiles = read_profiles_from_yaml()
@@ -159,118 +268,169 @@ def start(args):
     logger.info("Starting HTTP listener on port %d...", port)
     start_server_thread(port)
 
-    for hosted_service in hosted_services:
-        if "wscn:ScannerServiceType" in hosted_service.types:
-            listen_addr = "http://%s:%d/wsd" % (args.self, port)
+    if args.passive:
+        _run_passive(args, listen_addr, port)
+    else:
+        _run_renewing(hosted_service, listen_addr, port)
 
-            subscription_ids = []
 
-            def unsubscribe_all():
-                logger.info("Unsubscribing from device...")
-                for sub_id in subscription_ids:
-                    if not sub_id:
-                        continue
-                    try:
-                        wsd_eventing__operations.wsd_unsubscribe(hosted_service, sub_id)
-                    except Exception:
-                        pass
+def _run_renewing(hosted_service, listen_addr, port):
+    subscription_ids = []
 
-            def leave(code):
-                _wait_for_running_scans(SCAN_WAIT_S)
-                unsubscribe_all()
-                logger.info("Done. Exiting (code %d).", code)
-                os._exit(code)
+    def leave(code):
+        _wait_for_running_scans(SCAN_WAIT_S)
+        _unsubscribe_all(hosted_service, subscription_ids)
+        logger.info("Done. Exiting (code %d).", code)
+        os._exit(code)
 
-            def cleanup_on_exit(sig, frame):
-                unsubscribe_all()
-                logger.info("Done. Exiting.")
-                os._exit(0)
+    def cleanup_on_exit(sig, frame):
+        _unsubscribe_all(hosted_service, subscription_ids)
+        logger.info("Done. Exiting.")
+        os._exit(0)
 
-            signal.signal(signal.SIGINT, cleanup_on_exit)
-            signal.signal(signal.SIGTERM, cleanup_on_exit)
+    signal.signal(signal.SIGINT, cleanup_on_exit)
+    signal.signal(signal.SIGTERM, cleanup_on_exit)
 
-            logger.info("Pushing profiles to device...")
+    subscribed = _subscribe_profiles(hosted_service, listen_addr)
+    if subscribed is None:
+        logger.error("Exiting so the service can retry.")
+        os._exit(2)
+    subscription_ids.extend(subscribed)
 
-            # One all-events subscription (status, job events, etc.)
-            all_events_sub = wsd_scan__events.wsd_scanner_all_events_subscribe(hosted_service, listen_addr)
-            subscription_ids.append(all_events_sub)
+    # Subscribe once, then keep the process alive and renew the subscriptions
+    # (they last 1 hour, PT1H) instead of re-subscribing from scratch.
+    logger.info("Profiles pushed. Waiting for scan events on port %d...", port)
+    renew_works = None          # unknown until the first Renew
+    next_renew = time.monotonic() + RENEW_INTERVAL_S
+    resubscribe_at = time.monotonic() + RESUBSCRIBE_S
+    profile_watcher = _ProfileWatcher()
 
-            # One scan-available subscription per profile (creates panel entries)
-            for profile in wsd_globals.scan_profiles:
-                client_context = profile["id"]
-                result = wsd_scan__events.wsd_scan_available_event_subscribe(hosted_service,
-                                                                             profile["name"],
-                                                                             client_context,
-                                                                             listen_addr)
-                if not result:
-                    logger.error("Subscribe for profile %s failed; exiting so the service can retry.",
-                                 client_context)
-                    leave(2)
-                sub_id, dest_token = result
-                subscription_ids.append(sub_id)
-                if dest_token is not None:
-                    wsd_scan__events.profile_map[client_context] = profile
-                    wsd_scan__events.token_map[client_context] = dest_token
-                    wsd_scan__events.host_map[client_context] = hosted_service
+    while True:
+        time.sleep(2)
+        now = time.monotonic()
+        if renew_works is not False and now >= next_renew:
+            next_renew = now + RENEW_INTERVAL_S
+            result = _renew_all(hosted_service, subscription_ids)
+            if result == "ok":
+                if renew_works is None:
+                    logger.info("Renew accepted by the device; renewing every %d s.", RENEW_INTERVAL_S)
+                else:
+                    logger.info("Renew ok (%d subscription(s)).", len(subscription_ids))
+                renew_works = True
+            elif result == "unreachable":
+                logger.error("Device unreachable during Renew; exiting so the service can re-subscribe.")
+                leave(3)
+            else:
+                alive = _subscription_alive(hosted_service, subscription_ids[0]) if subscription_ids else False
+                if alive is None:
+                    logger.error("Device unreachable after a Renew fault; exiting to re-subscribe.")
+                    leave(3)
+                elif renew_works or alive is False:
+                    logger.warning("Subscriptions are no longer valid (device restarted?); "
+                                   "exiting to re-subscribe.")
+                    leave(3)
+                else:
+                    logger.warning("Device rejects Renew; re-subscribing cleanly every %d s instead.",
+                                   RESUBSCRIBE_S)
+                    renew_works = False
+        if renew_works is False and now >= resubscribe_at:
+            logger.info("Re-subscribing before the subscriptions expire (Renew not supported).")
+            leave(4)
+        profile_watcher.reload_if_changed()
 
-            # Subscribe once, then keep the process alive and renew the subscriptions
-            # (they last 1 hour, PT1H) instead of re-subscribing from scratch.
-            logger.info("Profiles pushed. Waiting for scan events on port %d...", port)
-            renewable = [s for s in subscription_ids if s]
-            renew_works = None          # unknown until the first Renew
-            next_renew = time.monotonic() + RENEW_INTERVAL_S
-            resubscribe_at = time.monotonic() + RESUBSCRIBE_S
 
-            # Profile hot-reload: poll profiles dir for changes
-            watched_dir = profiles_dir()
-            last_mtime = os.path.getmtime(watched_dir)
+class PassiveReceiver:
+    def __init__(self, args, listen_addr, presence):
+        self.args = args
+        self.listen_addr = listen_addr
+        self.presence = presence
+        self.lifetime_s = xml_helpers.parse_xml_duration(RENEW_EXPIRES).total_seconds()
+        self.hosted_service = None
+        self.subscription_ids = []
+        self.expires_at = 0
+        self.was_present = False
+        self.subscribe_at = None
+        self.attempts = 0
+        self.finished_scans_seen = wsd_scan__events.finished_scans()
 
-            while True:
-                time.sleep(2)
-                now = time.monotonic()
-                if renew_works is not False and now >= next_renew:
-                    next_renew = now + RENEW_INTERVAL_S
-                    result = _renew_all(hosted_service, renewable)
-                    if result == "ok":
-                        if renew_works is None:
-                            logger.info("Renew accepted by the device; renewing every %d s.", RENEW_INTERVAL_S)
-                        else:
-                            logger.info("Renew ok (%d subscription(s)).", len(renewable))
-                        renew_works = True
-                    elif result == "unreachable":
-                        logger.error("Device unreachable during Renew; exiting so the service can re-subscribe.")
-                        leave(3)
-                    else:
-                        alive = _subscription_alive(hosted_service, renewable[0]) if renewable else False
-                        if alive is None:
-                            logger.error("Device unreachable after a Renew fault; exiting to re-subscribe.")
-                            leave(3)
-                        elif renew_works or alive is False:
-                            logger.warning("Subscriptions are no longer valid (device restarted?); "
-                                           "exiting to re-subscribe.")
-                            leave(3)
-                        else:
-                            logger.warning("Device rejects Renew; re-subscribing cleanly every %d s instead.",
-                                           RESUBSCRIBE_S)
-                            renew_works = False
-                if renew_works is False and now >= resubscribe_at:
-                    logger.info("Re-subscribing before the subscriptions expire (Renew not supported).")
-                    leave(4)
-                try:
-                    current_mtime = os.path.getmtime(watched_dir)
-                    if current_mtime != last_mtime:
-                        last_mtime = current_mtime
-                        logger.info("Profiles changed, reloading...")
-                        new_profiles = read_profiles_from_yaml()
-                        wsd_globals.scan_profiles = new_profiles
-                        for p in new_profiles:
-                            ctx = p["id"]
-                            if ctx in wsd_scan__events.profile_map:
-                                wsd_scan__events.profile_map[ctx] = p
-                                logger.info("Updated profile: %s", ctx)
-                        logger.info("Profile reload complete (%d profiles).", len(new_profiles))
-                except Exception as e:
-                    logger.debug("Profile reload check failed: %s", e)
+    def subscribed(self, now):
+        return bool(self.subscription_ids) and now < self.expires_at
+
+    def tick(self, now):
+        present = self.presence.is_present(now)
+        if present and not self.was_present:
+            logger.info("Device is on; subscribing in %d s.", POWER_ON_DELAY_S)
+            self.subscribe_at = now + POWER_ON_DELAY_S
+            self.attempts = 0
+        elif self.was_present and not present:
+            logger.info("Device is off; its subscriptions are gone. Waiting for it to come back.")
+            self.subscription_ids = []
+            self.subscribe_at = None
+        self.was_present = present
+
+        if self.subscribe_at is not None and now >= self.subscribe_at:
+            self._subscribe(now)
+
+        finished = wsd_scan__events.finished_scans()
+        if finished != self.finished_scans_seen and wsd_scan__events.active_scans() == 0:
+            self.finished_scans_seen = finished
+            if self.subscribed(now):
+                self._renew_after_scan(now)
+
+        if self.subscription_ids and now >= self.expires_at:
+            logger.info("Subscriptions expired after %d min without a scan. Switch the device off and on "
+                        "to get the panel entries back.", self.lifetime_s // 60)
+            self.subscription_ids = []
+
+    def _subscribe(self, now):
+        self.attempts += 1
+        connection = _connect(self.args, self.listen_addr)
+        if connection:
+            self.hosted_service, self.subscription_ids = connection
+            self.expires_at = now + self.lifetime_s
+            self.subscribe_at = None
+            logger.info("Profiles pushed (%d subscription(s)); they stay on the panel for %d min after the "
+                        "last scan.", len(self.subscription_ids), self.lifetime_s // 60)
+        elif self.attempts < SUBSCRIBE_ATTEMPTS:
+            self.subscribe_at = now + POWER_ON_DELAY_S
+        else:
+            logger.error("Giving up until the device is switched off and on again.")
+            self.subscribe_at = None
+
+    def _renew_after_scan(self, now):
+        result = _renew_all(self.hosted_service, self.subscription_ids)
+        if result == "ok":
+            self.expires_at = now + self.lifetime_s
+            logger.info("Renewed after the scan (%d subscription(s)).", len(self.subscription_ids))
+        else:
+            logger.warning("Renew after the scan failed (%s); the panel entries lapse on schedule.", result)
+
+    def stop(self, now):
+        if self.subscribed(now) and self.presence.is_present(now):
+            _unsubscribe_all(self.hosted_service, self.subscription_ids)
+
+
+def _run_passive(args, listen_addr, port):
+    device_ip = urlparse(args.target).hostname
+    presence = ssdp_presence.SsdpPresence(device_ip, ABSENT_AFTER_S)
+    presence.start(args.self)
+    receiver = PassiveReceiver(args, listen_addr, presence)
+
+    def cleanup_on_exit(sig, frame):
+        receiver.stop(time.monotonic())
+        logger.info("Done. Exiting.")
+        os._exit(0)
+
+    signal.signal(signal.SIGINT, cleanup_on_exit)
+    signal.signal(signal.SIGTERM, cleanup_on_exit)
+
+    logger.info("Passive mode: waiting for %s to announce itself over SSDP; scan events on port %d.",
+                device_ip, port)
+    profile_watcher = _ProfileWatcher()
+    while True:
+        time.sleep(2)
+        receiver.tick(time.monotonic())
+        profile_watcher.reload_if_changed()
 
 
 def start_server_thread(port=DEFAULT_PORT):
@@ -380,6 +540,10 @@ def main():
                               help="HTTP listener port (default: %d)" % DEFAULT_PORT)
     start_parser.add_argument('--auto', action="store_true", default=False,
                               help="Auto-discover WSD scanners via UDP multicast (no -t needed)")
+    start_parser.add_argument('--passive', action="store_true", default=False,
+                              help="Never wake the device: subscribe when it announces itself over SSDP after "
+                                   "being switched on, renew only after scans, and let the panel entries lapse "
+                                   "after the subscription lifetime without a scan. Needs --target.")
     start_parser.add_argument('-d', '--debug', action="store_true", default=False,
                               help="Enable debug output (SOAP exchanges)")
     start_parser.set_defaults(func=start)

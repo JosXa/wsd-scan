@@ -2,7 +2,7 @@
 # -*- encoding: utf-8 -*-
 
 import typing
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import lxml.etree as etree
 
@@ -140,5 +140,10 @@ def wsd_get_status(hosted_service: wsd_transfer__structures.HostedService,
     if wsd_common.check_fault(x):
         return False
     e = wsd_common.xml_find(x, ".//wse:Expires")
-    return xml_helpers.parse_xml_datetime(e.text.replace(" ", ""), weak=True) if e is not None else None
+    if e is None:
+        return None
+    expires = e.text.replace(" ", "")
+    if expires.startswith("P"):
+        return datetime.now(timezone.utc) + xml_helpers.parse_xml_duration(expires)
+    return xml_helpers.parse_xml_datetime(expires, weak=True)
 

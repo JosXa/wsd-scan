@@ -128,6 +128,30 @@ unless-stopped` both do that.
 Exit codes: `2` subscribe failed, `3` subscriptions lost, `4` planned
 re-subscribe (device without Renew support).
 
+### Passive mode
+
+Each Renew wakes a sleeping printer. If you switch the printer on when you
+want to scan, `wsd-scan start --passive -t <url> -s <ip>` never sends it a
+packet unless it is in use:
+
+- It listens for the SSDP `ssdp:alive` announcements that the printer
+  multicasts about once a minute, also while it sleeps. When they start, the
+  printer has been switched on: the receiver waits for it to boot and then
+  subscribes. When they stop, or the printer announces `ssdp:byebye`, the
+  printer counts as switched off.
+- It renews the subscriptions only after a scan, while the printer is awake
+  anyway.
+- After `WSD_SCAN_RENEW_EXPIRES` without a scan, the subscriptions lapse and
+  the panel entries disappear. Switch the printer off and on to get them back.
+
+The printer must send SSDP (most network printers with UPnP do), and the
+`--target` URL must use its IP address.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WSD_SCAN_ABSENT_AFTER_S` | `120` | seconds without an SSDP announcement after which the printer counts as switched off |
+| `WSD_SCAN_POWER_ON_DELAY_S` | `30` | seconds to wait after the printer appears before subscribing, and between retries |
+
 ## Email delivery
 
 To receive scanned documents as email attachments, configure SMTP credentials
