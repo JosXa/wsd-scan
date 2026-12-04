@@ -1,7 +1,7 @@
 """
-Unit tests for passive mode: SSDP presence tracking and the subscribe/renew/lapse cycle.
+Unit tests for passive mode: reading the printer state over SNMP and the subscribe/renew/lapse cycle.
 
-No physical scanner required: SSDP messages, WS-Eventing calls and the scan counters are faked.
+No physical scanner required: SNMP answers and WS-Eventing calls are faked.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -10,50 +10,60 @@ from types import SimpleNamespace
 import lxml.etree as etree
 import pytest
 
-from wsd_scan import cli, ssdp_presence, wsd_eventing__operations, wsd_scan__events
+from wsd_scan import cli, printer_state, wsd_eventing__operations
+from wsd_scan.printer_state import PANEL_TEXT, SYS_UPTIME, PrinterState, _encode_oid, _tlv
 
-PRINTER = "192.168.178.29"
-ALIVE = (b"NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age=60\r\n"
-         b"NTS: ssdp:alive\r\nNT: urn:schemas-upnp-org:device:Printer:1\r\n\r\n")
-BYEBYE = ALIVE.replace(b"ssdp:alive", b"ssdp:byebye")
+BOOTED_S = cli.POWER_ON_DELAY_S + 600
 
 
-class TestSsdpPresence:
-    def test_absent_until_the_device_announces_itself(self):
-        presence = ssdp_presence.SsdpPresence(PRINTER, absent_after_s=120)
-        assert not presence.is_present(0)
-        presence.observe(PRINTER, ALIVE, 10)
-        assert presence.is_present(10)
-
-    def test_other_devices_are_ignored(self):
-        presence = ssdp_presence.SsdpPresence(PRINTER, absent_after_s=120)
-        presence.observe("192.168.178.1", ALIVE, 10)
-        assert not presence.is_present(10)
-
-    def test_silence_means_switched_off(self):
-        presence = ssdp_presence.SsdpPresence(PRINTER, absent_after_s=120)
-        presence.observe(PRINTER, ALIVE, 10)
-        assert presence.is_present(129)
-        assert not presence.is_present(130)
-
-    def test_byebye_means_switched_off_at_once(self):
-        presence = ssdp_presence.SsdpPresence(PRINTER, absent_after_s=120)
-        presence.observe(PRINTER, ALIVE, 10)
-        presence.observe(PRINTER, BYEBYE, 11)
-        assert not presence.is_present(11)
+def get_response(varbinds, error_status=0):
+    encoded = b"".join(_tlv(0x30, _encode_oid(oid) + _tlv(tag, value)) for oid, tag, value in varbinds)
+    pdu = _tlv(0xA2, _tlv(0x02, b"\x01") + _tlv(0x02, bytes([error_status])) + _tlv(0x02, b"\x00")
+               + _tlv(0x30, encoded))
+    return _tlv(0x30, _tlv(0x02, b"\x00") + _tlv(0x04, b"public") + pdu)
 
 
-class FakePresence:
+class TestSnmpPrinter:
+    def test_decodes_uptime_and_panel_text(self):
+        response = get_response([(SYS_UPTIME, 0x43, (164379876).to_bytes(4, "big")),
+                                 (PANEL_TEXT, 0x04, b"Sleeping....")])
+        assert printer_state.decode_response(response) == {SYS_UPTIME: 164379876, PANEL_TEXT: "Sleeping...."}
+
+    def test_error_status_is_rejected(self):
+        with pytest.raises(ValueError):
+            printer_state.decode_response(get_response([], error_status=2))
+
+    @pytest.mark.parametrize("panel_text, awake", [("Sleeping....", False), ("Ready to Copy", True)])
+    def test_panel_text_tells_whether_the_printer_sleeps(self, monkeypatch, panel_text, awake):
+        monkeypatch.setattr(printer_state, "snmp_get",
+                            lambda *args: {SYS_UPTIME: 12345, PANEL_TEXT: panel_text + "  "})
+        state = printer_state.SnmpPrinter("printer", "public", "sleeping").read()
+        assert state == PrinterState(123.45, panel_text, awake)
+
+    def test_silence_means_switched_off(self, monkeypatch):
+        def timeout(*args):
+            raise TimeoutError
+        monkeypatch.setattr(printer_state, "snmp_get", timeout)
+        assert printer_state.SnmpPrinter("printer", "public", "Sleeping").read() is None
+
+
+class FakePrinter:
     def __init__(self):
-        self.on = False
+        self.state = None
 
-    def is_present(self, now):
-        return self.on
+    def read(self):
+        return self.state
+
+    def wake(self, uptime_s=BOOTED_S):
+        self.state = PrinterState(uptime_s, "Ready to Copy", True)
+
+    def sleep(self, uptime_s=BOOTED_S):
+        self.state = PrinterState(uptime_s, "Sleeping....", False)
 
 
 @pytest.fixture
 def device(monkeypatch):
-    calls = SimpleNamespace(connects=0, renews=0, unsubscribes=0, finished=0, active=0, connect_result=True)
+    calls = SimpleNamespace(connects=0, renews=0, unsubscribes=0, connect_result=True, renew_result="ok")
 
     def connect(args, listen_addr):
         calls.connects += 1
@@ -61,7 +71,7 @@ def device(monkeypatch):
 
     def renew_all(hosted_service, subscription_ids):
         calls.renews += 1
-        return "ok"
+        return calls.renew_result
 
     def unsubscribe_all(hosted_service, subscription_ids):
         calls.unsubscribes += 1
@@ -69,94 +79,116 @@ def device(monkeypatch):
     monkeypatch.setattr(cli, "_connect", connect)
     monkeypatch.setattr(cli, "_renew_all", renew_all)
     monkeypatch.setattr(cli, "_unsubscribe_all", unsubscribe_all)
-    monkeypatch.setattr(cli.wsd_scan__events, "finished_scans", lambda: calls.finished)
-    monkeypatch.setattr(cli.wsd_scan__events, "active_scans", lambda: calls.active)
     return calls
 
 
-def switched_on_receiver(device, presence):
-    receiver = cli.PassiveReceiver(SimpleNamespace(), "http://pc/wsd", presence)
-    presence.on = True
-    receiver.tick(0)
-    receiver.tick(cli.POWER_ON_DELAY_S)
-    return receiver
+@pytest.fixture
+def printer():
+    return FakePrinter()
+
+
+@pytest.fixture
+def receiver(printer):
+    return cli.PassiveReceiver(SimpleNamespace(), "http://pc/wsd", printer)
 
 
 class TestPassiveReceiver:
-    def test_nothing_is_sent_while_the_device_is_off(self, device):
-        receiver = cli.PassiveReceiver(SimpleNamespace(), "http://pc/wsd", FakePresence())
+    def test_nothing_is_sent_while_the_device_sleeps(self, device, printer, receiver):
+        printer.sleep()
         for now in range(0, 7200, 2):
             receiver.tick(now)
-        assert device.connects == 0
+        assert (device.connects, device.renews) == (0, 0)
 
-    def test_subscribes_after_the_device_has_booted(self, device):
-        presence = FakePresence()
-        receiver = cli.PassiveReceiver(SimpleNamespace(), "http://pc/wsd", presence)
-        presence.on = True
+    def test_subscribes_as_soon_as_the_device_wakes(self, device, printer, receiver):
+        printer.sleep()
+        receiver.tick(0)
+        printer.wake()
+        receiver.tick(2)
+        assert device.connects == 1
+        assert receiver.subscribed(2)
+
+    def test_waits_for_a_freshly_booted_device(self, device, printer, receiver):
+        printer.wake(uptime_s=5)
         receiver.tick(0)
         assert device.connects == 0
-        receiver.tick(cli.POWER_ON_DELAY_S)
+        printer.wake(uptime_s=cli.POWER_ON_DELAY_S)
+        receiver.tick(cli.POWER_ON_DELAY_S - 5)
         assert device.connects == 1
-        assert receiver.subscribed(cli.POWER_ON_DELAY_S)
 
-    def test_never_renews_without_a_scan(self, device):
-        presence = FakePresence()
-        receiver = switched_on_receiver(device, presence)
-        for now in range(cli.POWER_ON_DELAY_S, 4 * 3600, 2):
+    def test_keeps_renewing_while_the_device_stays_awake(self, device, printer, receiver):
+        printer.wake()
+        for now in range(0, 4 * 3600, 2):
             receiver.tick(now)
-        assert device.renews == 0
         assert device.connects == 1
-        assert not receiver.subscription_ids
+        assert device.renews == (4 * 3600 - 2) // cli.RENEW_INTERVAL_S
+        assert receiver.subscribed(4 * 3600)
 
-    def test_renews_once_a_scan_has_finished(self, device):
-        presence = FakePresence()
-        receiver = switched_on_receiver(device, presence)
-        device.active = 1
-        device.finished = 0
-        receiver.tick(600)
+    def test_waking_within_the_lifetime_renews_the_existing_subscriptions(self, device, printer, receiver):
+        printer.wake()
+        receiver.tick(0)
+        printer.sleep()
+        receiver.tick(60)
+        printer.wake()
+        receiver.tick(1800)
+        assert (device.connects, device.renews) == (1, 1)
+
+    def test_subscriptions_lapse_during_a_long_sleep_and_come_back_on_waking(self, device, printer, receiver):
+        printer.wake()
+        receiver.tick(0)
+        printer.sleep()
+        for now in range(2, 3 * 3600, 2):
+            receiver.tick(now)
+        assert not receiver.subscription_ids
         assert device.renews == 0
-        device.active = 0
-        device.finished = 1
-        receiver.tick(602)
-        assert device.renews == 1
-        assert receiver.subscribed(602 + receiver.lifetime_s - 1)
-
-    def test_switching_off_and_on_subscribes_afresh(self, device):
-        presence = FakePresence()
-        receiver = switched_on_receiver(device, presence)
-        presence.on = False
-        receiver.tick(100)
-        assert not receiver.subscription_ids
-        presence.on = True
-        receiver.tick(200)
-        receiver.tick(200 + cli.POWER_ON_DELAY_S)
+        printer.wake()
+        receiver.tick(3 * 3600)
         assert device.connects == 2
 
-    def test_retries_while_the_device_is_still_booting_then_gives_up(self, device):
+    def test_a_restart_subscribes_afresh(self, device, printer, receiver):
+        printer.wake()
+        receiver.tick(0)
+        printer.wake(uptime_s=cli.POWER_ON_DELAY_S + 1)
+        receiver.tick(60)
+        assert device.connects == 2
+
+    def test_a_rejected_renew_subscribes_afresh(self, device, printer, receiver):
+        printer.wake()
+        receiver.tick(0)
+        device.renew_result = "fault"
+        receiver.tick(cli.RENEW_INTERVAL_S)
+        receiver.tick(cli.RENEW_INTERVAL_S + 2)
+        assert device.connects == 2
+
+    def test_retries_then_gives_up_until_the_next_wake(self, device, printer, receiver):
         device.connect_result = False
-        presence = FakePresence()
-        receiver = cli.PassiveReceiver(SimpleNamespace(), "http://pc/wsd", presence)
-        presence.on = True
+        printer.wake()
         for now in range(0, 3600, 2):
             receiver.tick(now)
         assert device.connects == cli.SUBSCRIBE_ATTEMPTS
+        printer.sleep()
+        receiver.tick(3600)
+        printer.wake()
+        receiver.tick(3602)
+        assert device.connects == cli.SUBSCRIBE_ATTEMPTS + 1
 
-    def test_stop_unsubscribes_only_live_subscriptions(self, device):
-        presence = FakePresence()
-        receiver = switched_on_receiver(device, presence)
-        receiver.stop(100)
+    def test_a_silent_device_loses_its_subscriptions(self, device, printer, receiver):
+        printer.wake()
+        receiver.tick(0)
+        printer.state = None
+        receiver.tick(2)
+        assert not receiver.subscription_ids
+
+    def test_stop_unsubscribes_only_from_an_awake_device(self, device, printer, receiver):
+        printer.wake()
+        receiver.tick(0)
+        printer.sleep()
+        receiver.tick(2)
+        receiver.stop(2)
+        assert device.unsubscribes == 0
+        printer.wake()
+        receiver.tick(4)
+        receiver.stop(4)
         assert device.unsubscribes == 1
-        receiver.stop(cli.POWER_ON_DELAY_S + receiver.lifetime_s)
-        assert device.unsubscribes == 1
-
-
-class TestScanCounters:
-    def test_a_failed_scan_still_counts_as_finished(self):
-        before = wsd_scan__events.finished_scans()
-        with pytest.raises(KeyError):
-            wsd_scan__events.device_initiated_scan_worker("no-such-profile", "scan-1", "scan")
-        assert wsd_scan__events.finished_scans() == before + 1
-        assert wsd_scan__events.active_scans() == 0
 
 
 class TestGetStatus:

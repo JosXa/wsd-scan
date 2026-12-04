@@ -16,7 +16,7 @@ from . import wsd_transfer__operations
 from . import wsd_discovery__parsers
 from . import wsd_discovery__structures
 from . import wsd_eventing__operations
-from . import ssdp_presence
+from . import printer_state
 from . import xml_helpers
 
 logger = logging.getLogger("wsd_scan")
@@ -35,7 +35,8 @@ RENEW_INTERVAL_S = int(os.environ.get("WSD_SCAN_RENEW_S", "300"))
 RENEW_EXPIRES = os.environ.get("WSD_SCAN_RENEW_EXPIRES", "PT1H")
 RESUBSCRIBE_S = int(os.environ.get("WSD_SCAN_RESUBSCRIBE_S", "3300"))
 SCAN_WAIT_S = int(os.environ.get("WSD_SCAN_WAIT_FOR_SCANS_S", "300"))
-ABSENT_AFTER_S = int(os.environ.get("WSD_SCAN_ABSENT_AFTER_S", "120"))
+SNMP_COMMUNITY = os.environ.get("WSD_SCAN_SNMP_COMMUNITY", "public")
+SLEEP_TEXT = os.environ.get("WSD_SCAN_SLEEP_TEXT", "Sleeping")
 POWER_ON_DELAY_S = int(os.environ.get("WSD_SCAN_POWER_ON_DELAY_S", "30"))
 SUBSCRIBE_ATTEMPTS = 5
 
@@ -246,7 +247,7 @@ def start(args):
         logging.getLogger("wsd_scan").setLevel(logging.DEBUG)
 
     if args.passive and not args.target:
-        logger.error("--passive needs --target: it recognizes the device by the IP address in that URL.")
+        logger.error("--passive needs --target: it reads the device state over SNMP from the host in that URL.")
         return
     if not args.auto and not args.target:
         logger.error("Either --auto or --target is required.")
@@ -340,47 +341,55 @@ def _run_renewing(hosted_service, listen_addr, port):
 
 
 class PassiveReceiver:
-    def __init__(self, args, listen_addr, presence):
+    """Keeps the panel entries while the device is awake and sends it no WS-Eventing request while it sleeps,
+    because each request wakes it. Subscriptions lapse while the device sleeps and are renewed or replaced as
+    soon as its control panel wakes up."""
+
+    def __init__(self, args, listen_addr, printer):
         self.args = args
         self.listen_addr = listen_addr
-        self.presence = presence
+        self.printer = printer
         self.lifetime_s = xml_helpers.parse_xml_duration(RENEW_EXPIRES).total_seconds()
         self.hosted_service = None
         self.subscription_ids = []
         self.expires_at = 0
-        self.was_present = False
-        self.subscribe_at = None
+        self.renew_at = 0
+        self.retry_at = 0
         self.attempts = 0
-        self.finished_scans_seen = wsd_scan__events.finished_scans()
+        self.state = None
 
     def subscribed(self, now):
         return bool(self.subscription_ids) and now < self.expires_at
 
     def tick(self, now):
-        present = self.presence.is_present(now)
-        if present and not self.was_present:
-            logger.info("Device is on; subscribing in %d s.", POWER_ON_DELAY_S)
-            self.subscribe_at = now + POWER_ON_DELAY_S
-            self.attempts = 0
-        elif self.was_present and not present:
-            logger.info("Device is off; its subscriptions are gone. Waiting for it to come back.")
+        previous, state = self.state, self.printer.read()
+        self.state = state
+        if state is None:
+            if previous is not None:
+                logger.info("Device does not answer SNMP; treating it as switched off.")
             self.subscription_ids = []
-            self.subscribe_at = None
-        self.was_present = present
-
-        if self.subscribe_at is not None and now >= self.subscribe_at:
-            self._subscribe(now)
-
-        finished = wsd_scan__events.finished_scans()
-        if finished != self.finished_scans_seen and wsd_scan__events.active_scans() == 0:
-            self.finished_scans_seen = finished
-            if self.subscribed(now):
-                self._renew_after_scan(now)
-
+            return
+        if previous is not None and state.uptime_s < previous.uptime_s:
+            logger.info("Device restarted; its subscriptions are gone.")
+            self.subscription_ids = []
         if self.subscription_ids and now >= self.expires_at:
-            logger.info("Subscriptions expired after %d min without a scan. Switch the device off and on "
-                        "to get the panel entries back.", self.lifetime_s // 60)
+            logger.info("Subscriptions lapsed while the device slept.")
             self.subscription_ids = []
+
+        if not state.awake:
+            if previous is not None and previous.awake:
+                logger.info("Device fell asleep (panel: %s).", state.panel_text)
+            return
+        if previous is None or not previous.awake:
+            logger.info("Device is awake (panel: %s).", state.panel_text)
+            self.attempts = 0
+            self.retry_at = 0
+
+        if self.subscription_ids:
+            if now >= self.renew_at:
+                self._renew(now)
+        elif state.uptime_s >= POWER_ON_DELAY_S and now >= self.retry_at and self.attempts < SUBSCRIBE_ATTEMPTS:
+            self._subscribe(now)
 
     def _subscribe(self, now):
         self.attempts += 1
@@ -388,33 +397,35 @@ class PassiveReceiver:
         if connection:
             self.hosted_service, self.subscription_ids = connection
             self.expires_at = now + self.lifetime_s
-            self.subscribe_at = None
-            logger.info("Profiles pushed (%d subscription(s)); they stay on the panel for %d min after the "
-                        "last scan.", len(self.subscription_ids), self.lifetime_s // 60)
+            self.renew_at = now + RENEW_INTERVAL_S
+            logger.info("Profiles pushed (%d subscription(s)).", len(self.subscription_ids))
         elif self.attempts < SUBSCRIBE_ATTEMPTS:
-            self.subscribe_at = now + POWER_ON_DELAY_S
+            self.retry_at = now + POWER_ON_DELAY_S
         else:
-            logger.error("Giving up until the device is switched off and on again.")
-            self.subscribe_at = None
+            logger.error("Giving up until the device wakes up again.")
 
-    def _renew_after_scan(self, now):
+    def _renew(self, now):
         result = _renew_all(self.hosted_service, self.subscription_ids)
         if result == "ok":
             self.expires_at = now + self.lifetime_s
-            logger.info("Renewed after the scan (%d subscription(s)).", len(self.subscription_ids))
+            self.renew_at = now + RENEW_INTERVAL_S
+        elif result == "fault":
+            logger.info("Device no longer knows the subscriptions; subscribing afresh.")
+            self.subscription_ids = []
+            self.attempts = 0
+            self.retry_at = now
         else:
-            logger.warning("Renew after the scan failed (%s); the panel entries lapse on schedule.", result)
+            self.renew_at = now + POWER_ON_DELAY_S
 
     def stop(self, now):
-        if self.subscribed(now) and self.presence.is_present(now):
+        if self.subscribed(now) and self.state is not None and self.state.awake:
             _unsubscribe_all(self.hosted_service, self.subscription_ids)
 
 
 def _run_passive(args, listen_addr, port):
     device_ip = urlparse(args.target).hostname
-    presence = ssdp_presence.SsdpPresence(device_ip, ABSENT_AFTER_S)
-    presence.start(args.self)
-    receiver = PassiveReceiver(args, listen_addr, presence)
+    printer = printer_state.SnmpPrinter(device_ip, SNMP_COMMUNITY, SLEEP_TEXT)
+    receiver = PassiveReceiver(args, listen_addr, printer)
 
     def cleanup_on_exit(sig, frame):
         receiver.stop(time.monotonic())
@@ -424,7 +435,7 @@ def _run_passive(args, listen_addr, port):
     signal.signal(signal.SIGINT, cleanup_on_exit)
     signal.signal(signal.SIGTERM, cleanup_on_exit)
 
-    logger.info("Passive mode: waiting for %s to announce itself over SSDP; scan events on port %d.",
+    logger.info("Passive mode: watching the control panel of %s over SNMP; scan events on port %d.",
                 device_ip, port)
     profile_watcher = _ProfileWatcher()
     while True:
@@ -541,9 +552,8 @@ def main():
     start_parser.add_argument('--auto', action="store_true", default=False,
                               help="Auto-discover WSD scanners via UDP multicast (no -t needed)")
     start_parser.add_argument('--passive', action="store_true", default=False,
-                              help="Never wake the device: subscribe when it announces itself over SSDP after "
-                                   "being switched on, renew only after scans, and let the panel entries lapse "
-                                   "after the subscription lifetime without a scan. Needs --target.")
+                              help="Never wake the device: watch its control panel over SNMP, keep the panel "
+                                   "entries while it is awake, and let them lapse while it sleeps. Needs --target.")
     start_parser.add_argument('-d', '--debug', action="store_true", default=False,
                               help="Enable debug output (SOAP exchanges)")
     start_parser.set_defaults(func=start)

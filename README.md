@@ -130,27 +130,32 @@ re-subscribe (device without Renew support).
 
 ### Passive mode
 
-Each Renew wakes a sleeping printer. If you switch the printer on when you
-want to scan, `wsd-scan start --passive -t <url> -s <ip>` never sends it a
-packet unless it is in use:
+Each WS-Eventing request (Subscribe, Renew) wakes a sleeping printer, and
+printers such as the Samsung C480W grant subscriptions for one hour at most.
+`wsd-scan start --passive -t <url> -s <ip>` keeps the panel entries only while
+the printer is awake:
 
-- It listens for the SSDP `ssdp:alive` announcements that the printer
-  multicasts about once a minute, also while it sleeps. When they start, the
-  printer has been switched on: the receiver waits for it to boot and then
-  subscribes. When they stop, or the printer announces `ssdp:byebye`, the
-  printer counts as switched off.
-- It renews the subscriptions only after a scan, while the printer is awake
-  anyway.
-- After `WSD_SCAN_RENEW_EXPIRES` without a scan, the subscriptions lapse and
-  the panel entries disappear. Switch the printer off and on to get them back.
+- Every 2 s it reads the printer's uptime and the first line of its control
+  panel over SNMPv1 (Printer MIB `prtConsoleDisplayBufferText`). The network
+  controller answers these queries without waking the printer.
+- When the panel text stops containing `WSD_SCAN_SLEEP_TEXT`, for example
+  because you pressed a button, it subscribes at once, or renews subscriptions
+  that are still alive. A printer that has just booted gets
+  `WSD_SCAN_POWER_ON_DELAY_S` first.
+- While the printer is awake it renews every `WSD_SCAN_RENEW_S`. While it
+  sleeps it sends nothing, so the subscriptions lapse after the last renew
+  plus `WSD_SCAN_RENEW_EXPIRES`; waking the printer brings them back.
+- A lower uptime means the printer restarted and lost its subscriptions; no
+  SNMP answer means it is switched off.
 
-The printer must send SSDP (most network printers with UPnP do), and the
-`--target` URL must use its IP address.
+The printer must answer SNMPv1 GET requests, and the `--target` URL must use
+its IP address.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `WSD_SCAN_ABSENT_AFTER_S` | `120` | seconds without an SSDP announcement after which the printer counts as switched off |
-| `WSD_SCAN_POWER_ON_DELAY_S` | `30` | seconds to wait after the printer appears before subscribing, and between retries |
+| `WSD_SCAN_SLEEP_TEXT` | `Sleeping` | panel text (case-insensitive) that the printer shows while it sleeps |
+| `WSD_SCAN_SNMP_COMMUNITY` | `public` | SNMPv1 community |
+| `WSD_SCAN_POWER_ON_DELAY_S` | `30` | uptime in seconds before a freshly booted printer is subscribed, and seconds between retries |
 
 ## Email delivery
 

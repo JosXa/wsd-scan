@@ -30,21 +30,14 @@ token_map = {}
 host_map = {}
 profile_map = {}
 
-# Scan workers currently transferring images (cli waits for them before it exits to re-subscribe) and scan
-# workers that have ended (passive mode renews the subscriptions after each scan).
+# Scan workers currently transferring images (cli waits for them before it exits to re-subscribe).
 _active_scans = 0
-_finished_scans = 0
 _active_lock = threading.Lock()
 
 
 def active_scans():
     with _active_lock:
         return _active_scans
-
-
-def finished_scans():
-    with _active_lock:
-        return _finished_scans
 
 
 def _scan_started():
@@ -54,10 +47,9 @@ def _scan_started():
 
 
 def _scan_finished():
-    global _active_scans, _finished_scans
+    global _active_scans
     with _active_lock:
         _active_scans -= 1
-        _finished_scans += 1
 
 
 def wsd_scanner_all_events_subscribe(hosted_scan_service: wsd_transfer__structures.HostedService,
