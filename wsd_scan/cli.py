@@ -5,6 +5,7 @@ import secrets
 import signal
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 import yaml
@@ -74,8 +75,21 @@ def noop(args):
     logger.info("Nothing to do")
 
 
+def config_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "wsd-scan"
+
+
+def configured_target():
+    target = config_dir() / "target"
+    return target.read_text().strip() if target.is_file() else None
+
+
 def profiles_dir():
-    return os.path.expanduser(os.environ.get("WSD_SCAN_PROFILES_DIR") or wsd_common.abs_path("profiles"))
+    directory = os.environ.get("WSD_SCAN_PROFILES_DIR")
+    if directory:
+        return os.path.expanduser(directory)
+    profiles = config_dir() / "profiles"
+    return str(profiles) if profiles.is_dir() else wsd_common.abs_path("profiles")
 
 
 def read_profiles_from_yaml():
@@ -255,6 +269,8 @@ def start(args):
         wsd_common.enable_debug()
         logging.getLogger("wsd_scan").setLevel(logging.DEBUG)
 
+    if not args.auto and not args.target:
+        args.target = configured_target()
     if args.passive and not args.target:
         logger.error("--passive needs --target: it reads the device state over SNMP from the host in that URL.")
         return
@@ -484,6 +500,24 @@ def list_devices(args):
             print("      XAddrs: %s" % ', '.join(s.xaddrs))
 
 
+def scan(args):
+    profile = next((p for p in read_profiles_from_yaml() if p["id"] == args.profile), None)
+    if profile is None:
+        raise SystemExit(f"Unknown profile: {args.profile}. Run 'wsd-scan list-profiles' for available IDs.")
+    if args.out:
+        profile["target_folder"] = os.path.expandvars(os.path.expanduser(args.out))
+
+    args.target = args.target or configured_target()
+    args.auto = not args.target
+    try:
+        scanner = _find_scanner_service(args)
+        if scanner is None:
+            raise SystemExit(1)
+        print(wsd_scan__events.scan_page(scanner, profile))
+    except Exception as e:
+        raise SystemExit(f"Scan failed: {e}") from e
+
+
 def list_profiles(args):
     profiles = read_profiles_from_yaml()
     if not profiles:
@@ -548,20 +582,25 @@ def main():
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    parser = argparse.ArgumentParser(description='WSD Scan — push-scan receiver')
+    parser = argparse.ArgumentParser(description='WSD Scan — scan a page or receive scans from the printer panel')
     parser.set_defaults(func=noop)
     subparsers = parser.add_subparsers()
 
     start_parser = subparsers.add_parser("start", help="Start the scan receiver")
-    start_parser.add_argument('-t', '--target', action="store", default=None, type=str,
-                              help="WSD endpoint URL of the scanner (e.g. http://192.168.0.149:8018/wsd). "
-                                   "Required unless --auto is used.")
+    scan_parser = subparsers.add_parser("scan", help="Scan one page directly to a PDF")
+    for command in (start_parser, scan_parser):
+        command.add_argument('-t', '--target',
+                             help="WSD endpoint URL of the scanner (default: read ~/.config/wsd-scan/target)")
+        command.add_argument('-e', '--endpoint-reference',
+                             help="Device endpoint reference (a urn:uuid) to use as wsa:To when the "
+                                  "scanner does not answer an HTTP probe and rejects a bare URL. Read it "
+                                  "from a UDP WS-Discovery ProbeMatch. Only needed with --target.")
+    scan_parser.add_argument('--profile', required=True, help="Profile ID from wsd-scan list-profiles")
+    scan_parser.add_argument('--out', metavar="DIR", help="PDF directory (default: profile's target_folder)")
+    scan_parser.set_defaults(func=scan)
+
     start_parser.add_argument('-s', '--self', action="store", required=True, type=str,
                               help="Local IP the scanner can reach (e.g. 192.168.0.110)")
-    start_parser.add_argument('-e', '--endpoint-reference', action="store", default=None, type=str,
-                              help="Device endpoint reference (a urn:uuid) to use as wsa:To when the "
-                                   "scanner does not answer an HTTP probe and rejects a bare URL. Read it "
-                                   "from a UDP WS-Discovery ProbeMatch. Only needed with --target.")
     start_parser.add_argument('-p', '--port', action="store", type=int, default=DEFAULT_PORT,
                               help="HTTP listener port (default: %d)" % DEFAULT_PORT)
     start_parser.add_argument('--auto', action="store_true", default=False,

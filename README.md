@@ -58,16 +58,23 @@ wsd-scan test-connection -t http://PRINTER_IP:PORT/wsd
 wsd-scan start -t http://192.168.0.149:8018/wsd -s 192.168.0.110
 wsd-scan start --auto -s 192.168.0.110
 wsd-scan start -t http://192.168.0.149:8018/wsd -s 192.168.0.110 -d
+wsd-scan scan --profile grayscale --out ~/Pictures/test
 ```
 
 Commands:
 - `start` — Start the scan receiver (daemon mode). Subscribes to events and waits for scans.
+- `scan --profile ID [--out DIR]` scans one page without a button press.
+  The command writes a PDF to `target_folder` or `DIR` and prints its path.
+  It skips email even if the profile enables it.
 - `list-devices` — Discover WSD scanners on the local network via UDP multicast.
 - `list-profiles` — List loaded scan profiles.
 - `test-connection` — Probe a device, fetch metadata, verify it has a scanner service.
 
+Both `start` and `scan` accept the scanner URL via `-t, --target` or read it from
+`~/.config/wsd-scan/target`. Without a URL, `scan` discovers the first scanner on
+the network. For `start`, pass `--auto` to use discovery.
+
 Options for `start`:
-- `-t, --target` — WSD endpoint URL of the scanner. Required unless `--auto` is used.
 - `-s, --self` — Local IP the scanner can reach (for callback). Required.
 - `-p, --port` — HTTP listener port (default: 6666).
 - `--auto` — Auto-discover WSD scanners via UDP multicast (no `-t` needed).
@@ -75,8 +82,9 @@ Options for `start`:
 
 ## Scan profiles
 
-Profiles are YAML files in `wsd_scan/profiles/`, or in the directory named by the
-`WSD_SCAN_PROFILES_DIR` environment variable. Each profile becomes an entry
+Put YAML profiles in `~/.config/wsd-scan/profiles/`. If that directory is missing,
+wsd-scan uses the bundled profiles in `wsd_scan/profiles/`. Set `WSD_SCAN_PROFILES_DIR`
+to override both locations. Each profile becomes an entry
 on the printer's scan panel. Hot-reloaded — edit a profile and it takes effect
 without restarting the service.
 

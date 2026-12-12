@@ -381,7 +381,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         t = threading.Thread(target=device_initiated_scan_worker,
                              args=(client_context,
                                    scan_identifier,
-                                   "scan-" + datetime.now().strftime("%Y-%m-%d_%H_%M_%S"),
+                                   scan_file_name(),
                                    input_source, allow_pull))
         t.start()
 
@@ -612,6 +612,10 @@ class WSDScannerMonitor:
                     and self.queues.job_ended_q.empty())
 
 
+def scan_file_name():
+    return "scan-" + datetime.now().strftime("%Y-%m-%d_%H_%M_%S")
+
+
 def device_initiated_scan_worker(client_context: str,
                                  scan_identifier: str,
                                  file_name: str,
@@ -632,7 +636,17 @@ def device_initiated_scan_worker(client_context: str,
     """
     _scan_started()
     try:
-        _scan_worker(client_context, scan_identifier, file_name, input_source, allow_pull)
+        profile_id = client_context.split(":", 1)[-1] if allow_pull else client_context
+        host = host_map[profile_id]
+        profile = profile_map[profile_id]
+        dest_token = token_map.get(client_context)
+        if not dest_token:
+            if not allow_pull:
+                logger.error("Unknown panel destination")
+                return
+            logger.warning("Panel selected an older registration; requesting the page directly.")
+        _scan_worker(host, profile, file_name, input_source=input_source, scan_identifier=scan_identifier,
+                     dest_token=dest_token, allow_pull=allow_pull)
     finally:
         _scan_finished()
 
@@ -651,18 +665,18 @@ def _start_scan(host, ticket, scan_identifier, dest_token, allow_pull):
             if not allow_pull:
                 raise
             logger.warning("Printer rejected the current destination token; requesting the page directly.")
-    elif allow_pull:
-        logger.warning("Panel selected an older registration; requesting the page directly.")
-    else:
-        raise RuntimeError("Unknown panel destination")
     return wsd_scan__operations.wsd_create_scan_job(host, ticket)
 
 
-def _scan_worker(client_context, scan_identifier, file_name, input_source=None, allow_pull=False):
-    profile_id = client_context.split(":", 1)[-1] if allow_pull else client_context
-    host = host_map[profile_id]
-    dest_token = token_map.get(client_context)
-    profile = profile_map[profile_id]
+def scan_page(host, profile):
+    files = _scan_worker(host, dict(profile, use_pdf=True, send_email=False), scan_file_name(), single_page=True)
+    if not files:
+        raise RuntimeError("No page saved")
+    return files[0]
+
+
+def _scan_worker(host, profile, file_name, *, input_source=None, scan_identifier=None, dest_token=None,
+                 allow_pull=False, single_page=False):
     description, config, status, std_ticket = wsd_scan__operations.wsd_get_scanner_elements(host)
 
     std_ticket.override_params(profile)
@@ -691,8 +705,8 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None, 
     # images are then fetched with repeated RetrieveImage calls on the same job until the device answers
     # ClientErrorNoImagesAvailable. Asking for one image per job and creating a new job for every page made
     # an HP Color Laser MFP 179fnw feed every sheet while only the first page arrived.
-    adf = str(std_ticket.doc_params.input_src).startswith("ADF")
-    std_ticket.doc_params.images_num = 0 if adf else 1
+    multi_page = not single_page and str(std_ticket.doc_params.input_src).startswith("ADF")
+    std_ticket.doc_params.images_num = 0 if multi_page else 1
 
     try:
         try:
@@ -727,7 +741,7 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None, 
             picture_files.append(picture_file)
             image_id += 1
 
-            if not adf:
+            if not multi_page:
                 break
 
         if picture_files and profile["use_pdf"]:
@@ -738,7 +752,7 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None, 
             os.replace(part_file_name, pdf_file_name)
             logger.info("Saved PDF: %s (%d page(s))", pdf_file_name, len(picture_files))
             attachments = [pdf_file_name]
-            if work_folder != target_folder:
+            if single_page or work_folder != target_folder:
                 for p in picture_files:
                     try:
                         os.remove(p)
@@ -755,6 +769,7 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None, 
 
         if profile["send_email"] and attachments:
             mail_service.MailService().sendMaiWithScannedDocuments(attachments)
+        return attachments
 
     except Exception as e:
         logger.error("Scan worker error: %s", e)

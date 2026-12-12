@@ -6,11 +6,14 @@ No physical scanner required.
 
 import os
 import re
+import sys
+from types import SimpleNamespace
 
 import pytest
+import yaml
 from PIL import Image
 
-from wsd_scan import wsd_scan__events, wsd_scan__operations
+from wsd_scan import cli, wsd_scan__events, wsd_scan__operations
 from wsd_scan.wsd_scan__structures import ScanTicket, DocumentParams, MediaSide
 
 
@@ -28,13 +31,15 @@ class FakeDevice:
     def __init__(self, pages):
         self.pages = pages
         self.jobs = []
+        self.selections = []
         self.retrieved = 0
 
     def get_scanner_elements(self, host):
         return None, None, None, make_ticket()
 
-    def create_scan_job(self, host, ticket, scan_identifier, dest_token):
+    def create_scan_job(self, host, ticket, scan_identifier="", dest_token=""):
         self.jobs.append(ticket.doc_params.images_num)
+        self.selections.append((scan_identifier, dest_token))
         return object()
 
     def retrieve_image(self, host, job, file_name):
@@ -73,6 +78,55 @@ def scan(monkeypatch, profile, input_source):
 def pdf_pages(path):
     with open(path, "rb") as f:
         return len(re.findall(rb"/Type\s*/Page\b", f.read()))
+
+
+class TestScanCommand:
+    @pytest.fixture
+    def configured(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+        monkeypatch.delenv("WSD_SCAN_PROFILES_DIR", raising=False)
+        config = tmp_path / "wsd-scan"
+        profiles = config / "profiles"
+        profiles.mkdir(parents=True)
+        (config / "target").write_text("http://printer/wsd\n")
+        profile = make_profile(tmp_path / "inbox", input_src="ADF", use_pdf=False)
+        (profiles / "document.yaml").write_text(yaml.safe_dump(profile))
+        monkeypatch.setattr(cli.wsd_discovery__operations, "get_device", lambda url: SimpleNamespace())
+
+        def metadata(target):
+            assert target.xaddrs == {"http://printer/wsd"}
+            return None, [SimpleNamespace(types=["wscn:ScannerServiceType"])]
+
+        monkeypatch.setattr(cli.wsd_transfer__operations, "wsd_get", metadata)
+        monkeypatch.setattr(sys, "argv", ["wsd-scan", "scan", "--profile", "test"])
+
+    @pytest.mark.parametrize("override", [False, True])
+    def test_one_page_without_panel_selection(self, configured, device, tmp_path, capsys, override):
+        fake = device(pages=3)
+        output = tmp_path / ("manual" if override else "inbox")
+        if override:
+            sys.argv.extend(["--out", str(output)])
+        cli.main()
+        assert fake.jobs == [1]
+        assert fake.selections == [("", "")]
+        assert fake.retrieved == 1
+        pdf, = output.iterdir()
+        assert pdf.suffix == ".pdf" and pdf_pages(pdf) == 1
+        assert capsys.readouterr().out.strip() == str(pdf)
+        if override:
+            assert not (tmp_path / "inbox").exists()
+
+    def test_no_image_is_a_failure(self, configured, device, tmp_path):
+        device(pages=0)
+        with pytest.raises(SystemExit, match="No page saved"):
+            cli.main()
+        assert not list((tmp_path / "inbox").iterdir())
+
+    def test_unknown_id_fails_before_discovery(self, configured, monkeypatch):
+        sys.argv[-1] = "missing"
+        monkeypatch.setattr(cli, "_find_scanner_service", lambda args: pytest.fail("unexpected discovery"))
+        with pytest.raises(SystemExit, match="Unknown profile: missing"):
+            cli.main()
 
 
 class TestMultiPage:
