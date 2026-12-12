@@ -10,6 +10,7 @@ import shutil
 import threading
 import typing
 from datetime import datetime, timedelta
+from xml.sax.saxutils import escape
 
 import img2pdf as img2pdf
 import lxml.etree as etree
@@ -29,7 +30,6 @@ logger = logging.getLogger("wsd_scan")
 token_map = {}
 host_map = {}
 profile_map = {}
-destination_rejected = threading.Event()
 
 # Scan workers currently transferring images (cli waits for them before it exits to re-subscribe).
 _active_scans = 0
@@ -232,34 +232,50 @@ def wsd_scan_available_event_subscribe(hosted_scan_service: wsd_transfer__struct
                 or False if a fault message is received instead
     """
 
-    if expiration is None:
-        pass
-    elif expiration.__class__ == "datetime.datetime":
+    result = subscribe_destinations(hosted_scan_service, {context_str: display_str}, notify_addr, expiration)
+    if not result:
+        return False
+    subscription_id, tokens = result
+    return subscription_id, tokens[context_str]
+
+
+def subscribe_destinations(hosted_scan_service, destinations, notify_addr, expiration=None):
+    if isinstance(expiration, datetime):
         expiration = xml_helpers.fmt_as_xml_datetime(expiration)
-    elif expiration.__class__ == "datetime.timedelta":
+    elif isinstance(expiration, timedelta):
         expiration = xml_helpers.fmt_as_xml_duration(expiration)
-    else:
+    elif expiration is not None:
         raise TypeError
 
     expiration_tag = ""
     if expiration is not None:
         expiration_tag = "<wse:Expires>%s</wse:Expires>" % expiration
 
+    entries = "".join(f"<wscn:ScanDestination><wscn:ClientDisplayName>{escape(name)}</wscn:ClientDisplayName>"
+                      f"<wscn:ClientContext>{escape(context)}</wscn:ClientContext></wscn:ScanDestination>"
+                      for context, name in destinations.items())
     fields_map = {"FROM": wsd_globals.urn,
                   "TO": hosted_scan_service.ep_ref_addr,
                   "NOTIFY_ADDR": notify_addr,
                   "OPT_EXPIRATION": expiration_tag,
-                  "DISPLAY_STR": display_str,
-                  "CONTEXT": context_str}
+                  "DESTINATIONS": entries}
     try:
         x = wsd_common.submit_request({hosted_scan_service.ep_ref_addr},
                                       "ws-scan__scan_available_event_subscribe.xml",
                                       fields_map)
-        dest_token = wsd_common.xml_find(x, ".//sca:DestinationToken").text
-        subscription_id = wsd_common.xml_find(x, ".//wse:Identifier").text
-        return subscription_id, dest_token
     except TimeoutError:
         return False
+    subscription_id = wsd_common.get_xml_str(x, ".//wse:Identifier")
+    if not subscription_id:
+        return False
+    tokens = {wsd_common.get_xml_str(response, "sca:ClientContext"):
+              wsd_common.get_xml_str(response, "sca:DestinationToken")
+              for response in wsd_common.xml_findall(x, ".//sca:DestinationResponse")}
+    if tokens.keys() != destinations.keys() or not all(tokens.values()):
+        logger.error("Incomplete destination response; cancelling subscription.")
+        wsd_eventing__operations.wsd_unsubscribe(hosted_scan_service, subscription_id)
+        return False
+    return subscription_id, tokens
 
 
 class QueuesSet:
@@ -329,7 +345,10 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
         if prefix != 'http://schemas.microsoft.com/windows/2006/08/wdp/scan':
             return
         if action == 'ScanAvailableEvent':
-            self.handle_scan_available_event(x)
+            printer_ip = context.get("printer_ip")
+            if printer_ip and self.client_address[0] != printer_ip:
+                return
+            self.handle_scan_available_event(x, allow_pull=bool(printer_ip))
 
         elif action == 'ScannerElementsChangeEvent':
             self.handle_scanner_elements_change_event(context['queues'], x)
@@ -350,7 +369,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
             self.handle_job_end_state_event(context['queues'], x)
 
     @staticmethod
-    def handle_scan_available_event(xml_tree):
+    def handle_scan_available_event(xml_tree, allow_pull=False):
         if wsd_globals.debug is True:
             logger.debug("SCAN AVAILABLE EVENT\n%s",
                          etree.tostring(xml_tree, pretty_print=True, xml_declaration=True).decode("ASCII"))
@@ -363,7 +382,7 @@ class RequestHandler(http.server.BaseHTTPRequestHandler):
                              args=(client_context,
                                    scan_identifier,
                                    "scan-" + datetime.now().strftime("%Y-%m-%d_%H_%M_%S"),
-                                   input_source))
+                                   input_source, allow_pull))
         t.start()
 
     @staticmethod
@@ -596,7 +615,8 @@ class WSDScannerMonitor:
 def device_initiated_scan_worker(client_context: str,
                                  scan_identifier: str,
                                  file_name: str,
-                                 input_source: str = None):
+                                 input_source: str = None,
+                                 allow_pull: bool = False):
     """
     Reply to a ScanAvailable event by issuing the creation of a new scan job.
     Waits for job completion and writes the output to files.
@@ -612,7 +632,7 @@ def device_initiated_scan_worker(client_context: str,
     """
     _scan_started()
     try:
-        _scan_worker(client_context, scan_identifier, file_name, input_source)
+        _scan_worker(client_context, scan_identifier, file_name, input_source, allow_pull)
     finally:
         _scan_finished()
 
@@ -623,10 +643,26 @@ def apply_levels(img, black, white):
     return img.point(lut * len(img.getbands()))
 
 
-def _scan_worker(client_context, scan_identifier, file_name, input_source=None):
-    host = host_map[client_context]
-    dest_token = token_map[client_context]
-    profile = profile_map[client_context]
+def _start_scan(host, ticket, scan_identifier, dest_token, allow_pull):
+    if dest_token:
+        try:
+            return wsd_scan__operations.wsd_create_scan_job(host, ticket, scan_identifier, dest_token)
+        except wsd_scan__operations.InvalidDestinationToken:
+            if not allow_pull:
+                raise
+            logger.warning("Printer rejected the current destination token; requesting the page directly.")
+    elif allow_pull:
+        logger.warning("Panel selected an older registration; requesting the page directly.")
+    else:
+        raise RuntimeError("Unknown panel destination")
+    return wsd_scan__operations.wsd_create_scan_job(host, ticket)
+
+
+def _scan_worker(client_context, scan_identifier, file_name, input_source=None, allow_pull=False):
+    profile_id = client_context.split(":", 1)[-1] if allow_pull else client_context
+    host = host_map[profile_id]
+    dest_token = token_map.get(client_context)
+    profile = profile_map[profile_id]
     description, config, status, std_ticket = wsd_scan__operations.wsd_get_scanner_elements(host)
 
     std_ticket.override_params(profile)
@@ -660,11 +696,9 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None):
 
     try:
         try:
-            job = wsd_scan__operations.wsd_create_scan_job(host, std_ticket, scan_identifier, dest_token)
+            job = _start_scan(host, std_ticket, scan_identifier, dest_token, allow_pull)
         except RuntimeError as e:
             logger.error("CreateScanJob failed: %s", e)
-            if isinstance(e, wsd_scan__operations.InvalidDestinationToken):
-                destination_rejected.set()
             job = None
         except StopIteration:
             logger.error("CreateScanJob: device did not respond. Aborting scan.")

@@ -26,10 +26,7 @@
                 http://schemas.microsoft.com/windows/2006/08/wdp/scan/ScanAvailableEvent
             </wse:Filter>
             <wscn:ScanDestinations>
-                <wscn:ScanDestination>
-                    <wscn:ClientDisplayName>{{DISPLAY_STR}}</wscn:ClientDisplayName>
-                    <wscn:ClientContext>{{CONTEXT}}</wscn:ClientContext>
-                </wscn:ScanDestination>
+                {{DESTINATIONS}}
             </wscn:ScanDestinations>
         </wse:Subscribe>
     </soap:Body>

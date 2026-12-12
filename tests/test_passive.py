@@ -197,36 +197,6 @@ class TestPassiveReceiver:
         receiver.tick(15 + cli.POWER_ON_DELAY_S)
         assert (device.connects, device.renews) == (2, 0)
 
-    @pytest.mark.parametrize("fault,refresh", [("ClientErrorInvalidDetinationToken", True),
-                                               ("ClientErrorInvalidDestinationToken", True),
-                                               ("ServerErrorNotAcceptingJobs", False)])
-    def test_only_rejected_tokens_replace_panel_entries(self, device, printer, receiver, monkeypatch,
-                                                       tmp_path, fault, refresh):
-        printer.wake()
-        receiver.tick(0)
-        response = etree.fromstring(
-            '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" '
-            'xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing"><soap:Header>'
-            '<wsa:Action>http://schemas.xmlsoap.org/ws/2004/08/addressing/fault</wsa:Action></soap:Header>'
-            '<soap:Body><soap:Fault><soap:Code><soap:Subcode><soap:Value>wscn:%s</soap:Value>'
-            '</soap:Subcode></soap:Code></soap:Fault></soap:Body></soap:Envelope>' % fault)
-        ticket = SimpleNamespace(override_params=lambda p: None, doc_params=SimpleNamespace(), as_map=dict)
-        monkeypatch.setattr(wsd_scan__operations, "wsd_get_scanner_elements", lambda h: (None, None, None, ticket))
-        monkeypatch.setattr(wsd_scan__operations.wsd_common, "submit_request", lambda *a: response)
-        monkeypatch.setitem(wsd_scan__events.host_map, "doc", SimpleNamespace(ep_ref_addr="urn:x"))
-        monkeypatch.setitem(wsd_scan__events.token_map, "doc", "token")
-        monkeypatch.setitem(wsd_scan__events.profile_map, "doc", {"image_format": "jpeg",
-                                                                 "target_folder": str(tmp_path),
-                                                                 "send_email": False})
-        wsd_scan__events.device_initiated_scan_worker("doc", "scan-1", "scan", "Platen")
-        printer.sleep()
-        receiver.tick(2)
-        assert (device.unsubscribes, device.connects) == (0, 1)
-        printer.wake()
-        receiver.tick(4)
-        receiver.tick(6)
-        assert (device.unsubscribes, device.connects) == ((1, 2) if refresh else (0, 1))
-
     def test_stop_unsubscribes_only_from_an_awake_device(self, device, printer, receiver):
         printer.wake()
         receiver.tick(0)
@@ -238,6 +208,69 @@ class TestPassiveReceiver:
         receiver.tick(4)
         receiver.stop(4)
         assert device.unsubscribes == 1
+
+
+@pytest.mark.parametrize("fault", [None, "ClientErrorInvalidDetinationToken",
+                                   "ClientErrorInvalidDestinationToken", "ServerErrorNotAcceptingJobs"])
+def test_panel_selection_uses_its_own_token_then_retries_only_token_faults(monkeypatch, tmp_path, fault):
+    common = cli.wsd_common
+    scanner = SimpleNamespace(ep_ref_addr="http://printer/wsd/scan")
+    profiles = [dict(id=name.lower(), name=name, target_folder=str(tmp_path), image_format="jpeg",
+                     send_email=False) for name in ("Document", "Photo")]
+    monkeypatch.setattr(cli.wsd_globals, "scan_profiles", profiles)
+    monkeypatch.setattr(cli, "_find_scanner_service", lambda args: scanner)
+    for name in ("token_map", "profile_map", "host_map"):
+        monkeypatch.setattr(wsd_scan__events, name, {})
+    ticket = SimpleNamespace(override_params=lambda p: None, doc_params=SimpleNamespace(), as_map=dict)
+    monkeypatch.setattr(wsd_scan__operations, "wsd_get_scanner_elements", lambda h: (None, None, None, ticket))
+    registrations, jobs, retrieved = [], [], []
+    monkeypatch.setattr(wsd_scan__operations.wsd_scan__parsers, "parse_scan_job", lambda x: x.text)
+    monkeypatch.setattr(wsd_scan__operations, "wsd_retrieve_image", lambda h, job, name: retrieved.append(job))
+
+    def post(addr, data):
+        xml = etree.fromstring(data.encode())
+        destinations = common.xml_findall(xml, ".//sca:ScanDestination")
+        if destinations:
+            contexts = {common.get_xml_str(d, "sca:ClientDisplayName"): common.get_xml_str(d, "sca:ClientContext")
+                        for d in destinations}
+            registrations.append(contexts)
+            tokens = "".join(f"<sca:DestinationResponse><sca:ClientContext>{ctx}</sca:ClientContext>"
+                             f"<sca:DestinationToken>{name}-token</sca:DestinationToken></sca:DestinationResponse>"
+                             for name, ctx in reversed(list(contexts.items())))
+            return (f'<wse:SubscribeResponse xmlns:wse="{common.NSMAP["wse"]}" xmlns:sca="{common.NSMAP["sca"]}">'
+                    f'<wse:Identifier>sub</wse:Identifier>{tokens}</wse:SubscribeResponse>').encode()
+        jobs.append((common.get_xml_str(xml, ".//sca:ScanIdentifier"),
+                     common.get_xml_str(xml, ".//sca:DestinationToken")))
+        if not jobs[-1][0]:
+            assert common.xml_find(xml, ".//sca:ScanIdentifier") is None
+            assert common.xml_find(xml, ".//sca:DestinationToken") is None
+        if not jobs[-1][0] or fault is None:
+            return (f'<soap:Envelope xmlns:soap="{common.NSMAP["soap"]}" xmlns:sca="{common.NSMAP["sca"]}" '
+                    f'xmlns:wsa="{common.NSMAP["wsa"]}"><wsa:Action>scan/CreateScanJobResponse</wsa:Action>'
+                    '<soap:Body><sca:CreateScanJobResponse>job</sca:CreateScanJobResponse></soap:Body>'
+                    '</soap:Envelope>').encode()
+        return (f'<soap:Envelope xmlns:soap="{common.NSMAP["soap"]}" xmlns:wsa="{common.NSMAP["wsa"]}">'
+                '<soap:Header><wsa:Action>http://schemas.xmlsoap.org/ws/2004/08/addressing/fault</wsa:Action>'
+                f'</soap:Header><soap:Body><soap:Fault><soap:Code><soap:Subcode><soap:Value>wscn:{fault}</soap:Value>'
+                '</soap:Subcode></soap:Code></soap:Fault></soap:Body></soap:Envelope>').encode()
+
+    monkeypatch.setattr(common, "soap_post_unicast", post)
+    for _ in range(2):
+        assert cli._connect(SimpleNamespace(), "http://pc/wsd") == (scanner, ["sub"])
+    old, current = registrations
+    assert old["Document"] != current["Document"]
+    assert set(current) == {"Document", "Photo"}
+    wsd_scan__events.device_initiated_scan_worker(current["Document"], "press", "page", "Platen", True)
+    expected = [("press", "Document-token")]
+    if fault in ("ClientErrorInvalidDetinationToken", "ClientErrorInvalidDestinationToken"):
+        expected.append((None, None))
+    assert jobs == expected
+    assert retrieved == ([] if fault == "ServerErrorNotAcceptingJobs" else ["job"])
+    jobs.clear()
+    retrieved.clear()
+    wsd_scan__events.device_initiated_scan_worker(old["Document"], "press2", "page", "Platen", True)
+    assert jobs == [(None, None)]
+    assert retrieved == ["job"]
 
 
 class TestGetStatus:

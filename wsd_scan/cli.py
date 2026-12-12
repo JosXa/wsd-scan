@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import secrets
 import signal
 import threading
 import time
@@ -232,13 +233,21 @@ def _connect(args, listen_addr):
         hosted_service = _find_scanner_service(args)
         if hosted_service is None:
             return None
-        subscription_ids = _subscribe_profiles(hosted_service, listen_addr)
+        registration = secrets.token_hex(4)
+        destinations = {f'{registration}:{p["id"]}': p["name"] for p in wsd_globals.scan_profiles}
+        result = wsd_scan__events.subscribe_destinations(hosted_service, destinations, listen_addr)
+        if not result:
+            logger.error("Printer refused the scan destinations.")
+            return None
+        subscription_id, tokens = result
+        wsd_scan__events.profile_map = {p["id"]: p for p in wsd_globals.scan_profiles}
+        wsd_scan__events.host_map = dict.fromkeys(wsd_scan__events.profile_map, hosted_service)
+        wsd_scan__events.token_map = tokens
+        logger.info("Registered %d destinations together (context %s).", len(tokens), registration)
     except Exception as e:
         logger.warning("Subscribing failed: %s", e)
         return None
-    if subscription_ids is None:
-        return None
-    return hosted_service, subscription_ids
+    return hosted_service, [subscription_id]
 
 
 def start(args):
@@ -267,7 +276,7 @@ def start(args):
     logger.info("Loaded %d profile(s).", len(wsd_globals.scan_profiles))
 
     logger.info("Starting HTTP listener on port %d...", port)
-    start_server_thread(port)
+    start_server_thread(port, urlparse(args.target).hostname if args.passive else None)
 
     if args.passive:
         _run_passive(args, listen_addr, port)
@@ -387,14 +396,6 @@ class PassiveReceiver:
             self.attempts = 0
             self.retry_at = 0
 
-        if wsd_scan__events.destination_rejected.is_set():
-            if wsd_scan__events.active_scans():
-                return
-            wsd_scan__events.destination_rejected.clear()
-            if self.subscription_ids:
-                logger.warning("Destination token rejected; replacing panel entries. Retry the scan once registered.")
-                self._replace_subscriptions(now)
-
         if self.subscription_ids:
             if now >= self.renew_at:
                 self._renew(now)
@@ -458,14 +459,14 @@ def _run_passive(args, listen_addr, port):
         profile_watcher.reload_if_changed()
 
 
-def start_server_thread(port=DEFAULT_PORT):
+def start_server_thread(port=DEFAULT_PORT, printer_ip=None):
     # daemon: if start() fails after this point the process must end (and be restarted), not hang on the listener
-    t = threading.Thread(target=start_server, args=(port,), daemon=True)
+    t = threading.Thread(target=start_server, args=(port, printer_ip), daemon=True)
     t.start()
 
 
-def start_server(port=DEFAULT_PORT):
-    context = {"queues": wsd_scan__events.QueuesSet()}
+def start_server(port=DEFAULT_PORT, printer_ip=None):
+    context = {"queues": wsd_scan__events.QueuesSet(), "printer_ip": printer_ip}
     server = wsd_scan__events.HTTPServerWithContext(('', port), wsd_scan__events.RequestHandler, context)
     server.serve_forever()
 

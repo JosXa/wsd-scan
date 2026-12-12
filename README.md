@@ -147,9 +147,10 @@ the printer is awake:
   plus `WSD_SCAN_RENEW_EXPIRES`; waking the printer brings them back.
 - A missed SNMP reply leaves the subscriptions in place. If uptime drops,
   the receiver registers the profiles again after the printer starts.
-- If the printer rejects a destination token, the receiver replaces the
-  panel entries when the printer is awake and idle. Select the profile
-  again to retry the page.
+- The receiver registers all profiles together. Each panel entry has a
+  unique `ClientContext` so a button press uses the token the printer issued
+  for that entry. If the printer reports an older entry or rejects the token,
+  the receiver requests the scan directly with the selected profile.
 
 The printer must answer SNMPv1 GET requests, and the `--target` URL must use
 its IP address.

@@ -5,6 +5,7 @@ import email
 import logging
 import typing
 from io import BytesIO
+from xml.sax.saxutils import escape
 
 import lxml.etree as etree
 import requests
@@ -118,10 +119,13 @@ def wsd_create_scan_job(hosted_scan_service: wsd_transfer__structures.HostedServ
     :rtype: wsd_scan__structures.ScanJob
     """
 
+    selection = ""
+    if scan_identifier or dest_token:
+        selection = (f"<wscn:ScanIdentifier>{escape(scan_identifier)}</wscn:ScanIdentifier>"
+                     f"<wscn:DestinationToken>{escape(dest_token)}</wscn:DestinationToken>")
     fields = {"FROM": wsd_globals.urn,
               "TO": hosted_scan_service.ep_ref_addr,
-              "SCAN_ID": scan_identifier,
-              "DEST_TOKEN": dest_token}
+              "PANEL_SELECTION": selection}
     x = wsd_common.submit_request({hosted_scan_service.ep_ref_addr},
                                   "ws-scan__create_scan_job.xml",
                                   {**fields, **tkt.as_map()})
