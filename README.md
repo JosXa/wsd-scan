@@ -145,8 +145,11 @@ the printer is awake:
 - While the printer is awake it renews every `WSD_SCAN_RENEW_S`. While it
   sleeps it sends nothing, so the subscriptions lapse after the last renew
   plus `WSD_SCAN_RENEW_EXPIRES`; waking the printer brings them back.
-- A lower uptime means the printer restarted and lost its subscriptions; no
-  SNMP answer means it is switched off.
+- A missed SNMP reply leaves the subscriptions in place. If uptime drops,
+  the receiver registers the profiles again after the printer starts.
+- If the printer rejects a destination token, the receiver replaces the
+  panel entries when the printer is awake and idle. Select the profile
+  again to retry the page.
 
 The printer must answer SNMPv1 GET requests, and the `--target` URL must use
 its IP address.

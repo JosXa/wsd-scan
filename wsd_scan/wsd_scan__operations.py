@@ -93,6 +93,10 @@ def wsd_validate_scan_ticket(hosted_scan_service: wsd_transfer__structures.Hoste
             return False, tkt
 
 
+class InvalidDestinationToken(RuntimeError):
+    pass
+
+
 def wsd_create_scan_job(hosted_scan_service: wsd_transfer__structures.HostedService,
                         tkt: wsd_scan__structures.ScanTicket,
                         scan_identifier: str = "",
@@ -125,7 +129,11 @@ def wsd_create_scan_job(hosted_scan_service: wsd_transfer__structures.HostedServ
     if wsd_common.check_fault(x):
         subcode = wsd_common.get_xml_str(x, ".//soap:Subcode/soap:Value")
         reason = wsd_common.get_xml_str(x, ".//soap:Reason/soap:Text")
-        raise RuntimeError("CreateScanJob rejected: %s — %s" % (subcode, reason))
+        message = "CreateScanJob rejected: %s — %s" % (subcode, reason)
+        if subcode and subcode.split(":")[-1] in ("ClientErrorInvalidDetinationToken",
+                                                  "ClientErrorInvalidDestinationToken"):
+            raise InvalidDestinationToken(message)
+        raise RuntimeError(message)
 
     x = wsd_common.xml_find(x, ".//sca:CreateScanJobResponse")
 

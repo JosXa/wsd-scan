@@ -357,6 +357,7 @@ class PassiveReceiver:
         self.retry_at = 0
         self.attempts = 0
         self.state = None
+        self.last_uptime_s = 0
 
     def subscribed(self, now):
         return bool(self.subscription_ids) and now < self.expires_at
@@ -366,10 +367,11 @@ class PassiveReceiver:
         self.state = state
         if state is None:
             if previous is not None:
-                logger.info("Device does not answer SNMP; treating it as switched off.")
-            self.subscription_ids = []
+                logger.info("No SNMP reply; waiting for the next uptime reading.")
             return
-        if previous is not None and state.uptime_s < previous.uptime_s:
+        restarted = state.uptime_s < self.last_uptime_s
+        self.last_uptime_s = state.uptime_s
+        if restarted:
             logger.info("Device restarted; its subscriptions are gone.")
             self.subscription_ids = []
         if self.subscription_ids and now >= self.expires_at:
@@ -380,10 +382,18 @@ class PassiveReceiver:
             if previous is not None and previous.awake:
                 logger.info("Device fell asleep (panel: %s).", state.panel_text)
             return
-        if previous is None or not previous.awake:
+        if restarted or previous is None or not previous.awake:
             logger.info("Device is awake (panel: %s).", state.panel_text)
             self.attempts = 0
             self.retry_at = 0
+
+        if wsd_scan__events.destination_rejected.is_set():
+            if wsd_scan__events.active_scans():
+                return
+            wsd_scan__events.destination_rejected.clear()
+            if self.subscription_ids:
+                logger.warning("Destination token rejected; replacing panel entries. Retry the scan once registered.")
+                self._replace_subscriptions(now)
 
         if self.subscription_ids:
             if now >= self.renew_at:
@@ -404,16 +414,20 @@ class PassiveReceiver:
         else:
             logger.error("Giving up until the device wakes up again.")
 
+    def _replace_subscriptions(self, now):
+        _unsubscribe_all(self.hosted_service, self.subscription_ids)
+        self.subscription_ids = []
+        self.attempts = 0
+        self.retry_at = now
+
     def _renew(self, now):
         result = _renew_all(self.hosted_service, self.subscription_ids)
         if result == "ok":
             self.expires_at = now + self.lifetime_s
             self.renew_at = now + RENEW_INTERVAL_S
         elif result == "fault":
-            logger.info("Device no longer knows the subscriptions; subscribing afresh.")
-            self.subscription_ids = []
-            self.attempts = 0
-            self.retry_at = now
+            logger.info("Device rejected renewal; replacing panel entries.")
+            self._replace_subscriptions(now)
         else:
             self.renew_at = now + POWER_ON_DELAY_S
 

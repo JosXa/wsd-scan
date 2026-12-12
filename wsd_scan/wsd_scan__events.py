@@ -29,6 +29,7 @@ logger = logging.getLogger("wsd_scan")
 token_map = {}
 host_map = {}
 profile_map = {}
+destination_rejected = threading.Event()
 
 # Scan workers currently transferring images (cli waits for them before it exits to re-subscribe).
 _active_scans = 0
@@ -662,6 +663,8 @@ def _scan_worker(client_context, scan_identifier, file_name, input_source=None):
             job = wsd_scan__operations.wsd_create_scan_job(host, std_ticket, scan_identifier, dest_token)
         except RuntimeError as e:
             logger.error("CreateScanJob failed: %s", e)
+            if isinstance(e, wsd_scan__operations.InvalidDestinationToken):
+                destination_rejected.set()
             job = None
         except StopIteration:
             logger.error("CreateScanJob: device did not respond. Aborting scan.")

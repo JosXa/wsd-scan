@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import lxml.etree as etree
 import pytest
 
-from wsd_scan import cli, printer_state, wsd_eventing__operations
+from wsd_scan import cli, printer_state, wsd_eventing__operations, wsd_scan__events, wsd_scan__operations
 from wsd_scan.printer_state import PANEL_TEXT, SYS_UPTIME, PrinterState, _encode_oid, _tlv
 
 BOOTED_S = cli.POWER_ON_DELAY_S + 600
@@ -40,7 +40,7 @@ class TestSnmpPrinter:
         state = printer_state.SnmpPrinter("printer", "public", "sleeping").read()
         assert state == PrinterState(123.45, panel_text, awake)
 
-    def test_silence_means_switched_off(self, monkeypatch):
+    def test_silence_returns_no_reading(self, monkeypatch):
         def timeout(*args):
             raise TimeoutError
         monkeypatch.setattr(printer_state, "snmp_get", timeout)
@@ -171,12 +171,61 @@ class TestPassiveReceiver:
         receiver.tick(3602)
         assert device.connects == cli.SUBSCRIBE_ATTEMPTS + 1
 
-    def test_a_silent_device_loses_its_subscriptions(self, device, printer, receiver):
+    def test_missed_poll_during_sleep_keeps_the_same_destinations(self, device, printer, receiver):
+        printer.wake()
+        receiver.tick(0)
+        printer.sleep()
+        receiver.tick(60)
+        printer.state = None
+        receiver.tick(900)
+        printer.sleep(BOOTED_S + 904)
+        receiver.tick(904)
+        assert (device.connects, device.renews) == (1, 0)
+        printer.wake(BOOTED_S + 1800)
+        receiver.tick(1800)
+        assert (device.connects, device.renews) == (1, 1)
+
+    def test_reboot_during_silence_waits_for_wsd_then_registers(self, device, printer, receiver):
         printer.wake()
         receiver.tick(0)
         printer.state = None
         receiver.tick(2)
-        assert not receiver.subscription_ids
+        printer.wake(5)
+        receiver.tick(20)
+        assert (device.connects, device.renews) == (1, 0)
+        printer.wake(cli.POWER_ON_DELAY_S)
+        receiver.tick(15 + cli.POWER_ON_DELAY_S)
+        assert (device.connects, device.renews) == (2, 0)
+
+    @pytest.mark.parametrize("fault,refresh", [("ClientErrorInvalidDetinationToken", True),
+                                               ("ClientErrorInvalidDestinationToken", True),
+                                               ("ServerErrorNotAcceptingJobs", False)])
+    def test_only_rejected_tokens_replace_panel_entries(self, device, printer, receiver, monkeypatch,
+                                                       tmp_path, fault, refresh):
+        printer.wake()
+        receiver.tick(0)
+        response = etree.fromstring(
+            '<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" '
+            'xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing"><soap:Header>'
+            '<wsa:Action>http://schemas.xmlsoap.org/ws/2004/08/addressing/fault</wsa:Action></soap:Header>'
+            '<soap:Body><soap:Fault><soap:Code><soap:Subcode><soap:Value>wscn:%s</soap:Value>'
+            '</soap:Subcode></soap:Code></soap:Fault></soap:Body></soap:Envelope>' % fault)
+        ticket = SimpleNamespace(override_params=lambda p: None, doc_params=SimpleNamespace(), as_map=dict)
+        monkeypatch.setattr(wsd_scan__operations, "wsd_get_scanner_elements", lambda h: (None, None, None, ticket))
+        monkeypatch.setattr(wsd_scan__operations.wsd_common, "submit_request", lambda *a: response)
+        monkeypatch.setitem(wsd_scan__events.host_map, "doc", SimpleNamespace(ep_ref_addr="urn:x"))
+        monkeypatch.setitem(wsd_scan__events.token_map, "doc", "token")
+        monkeypatch.setitem(wsd_scan__events.profile_map, "doc", {"image_format": "jpeg",
+                                                                 "target_folder": str(tmp_path),
+                                                                 "send_email": False})
+        wsd_scan__events.device_initiated_scan_worker("doc", "scan-1", "scan", "Platen")
+        printer.sleep()
+        receiver.tick(2)
+        assert (device.unsubscribes, device.connects) == (0, 1)
+        printer.wake()
+        receiver.tick(4)
+        receiver.tick(6)
+        assert (device.unsubscribes, device.connects) == ((1, 2) if refresh else (0, 1))
 
     def test_stop_unsubscribes_only_from_an_awake_device(self, device, printer, receiver):
         printer.wake()
